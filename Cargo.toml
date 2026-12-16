@@ -1,13 +1,15 @@
 [package]
-name = "ripplet-prism"
+name = "prism"
 description = "Prism: a layered paint and image editor built on Ripplet"
 version = "0.1.0"
-edition.workspace = true
-rust-version.workspace = true
-license.workspace = true
+edition = "2024"
+rust-version = "1.100"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/irah02/prism"
 publish = false
 
 [lib]
+name = "ripplet_prism"
 path = "src/lib.rs"
 
 [[bin]]
@@ -15,11 +17,15 @@ name = "prism"
 path = "src/main.rs"
 
 [dependencies]
-ripplet = { path = "../../crates/ripplet" }
+ripplet = "1.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 
 [dev-dependencies]
-ripplet = { path = "../../crates/ripplet", features = ["test-support"] }
-gpui = { workspace = true, features = ["test-support"] }
+ripplet = { version = "1.1", features = ["test-support"] }
+gpui = { version = "0.3.0", features = ["test-support"] }
+
+# GPUI is slow unoptimised; keep debug builds smooth.
+[profile.dev.package."*"]
+opt-level = 2
