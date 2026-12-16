@@ -21,6 +21,15 @@ A layered image editor in the style of pro suites, built with
 * Every action is a command, with a shortcut, a menu item and a palette entry (Ctrl+Shift+P).
   AI agents can edit images with it over MCP: `prism --mcp`.
 
+## Download
+
+Prebuilt binaries are on the [releases page](https://github.com/irah02/prism/releases):
+
+* **Windows**: `Prism-windows-x86_64.zip`, then run `prism.exe`.
+* **macOS** (Apple Silicon and Intel): `Prism-macos-universal.zip`. It isn't notarized, so the
+  first time, right-click `Prism.app`, choose Open, and confirm.
+* **Linux**: `Prism-linux-x86_64.AppImage`: `chmod +x` it and run it.
+
 ## Build
 
 Prism needs Rust 1.100 or later and, on Linux, the usual GPUI dependencies (Wayland or X11,

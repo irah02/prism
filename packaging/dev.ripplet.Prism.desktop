@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Prism
+GenericName=Image Editor
+Comment=Edit images with layers, adjustments, selections and filters
+Exec=prism %F
+Icon=dev.ripplet.Prism
+Terminal=false
+Categories=Graphics;RasterGraphics;2DGraphics;
+MimeType=image/png;image/jpeg;image/webp;
+StartupWMClass=dev.ripplet.Prism
