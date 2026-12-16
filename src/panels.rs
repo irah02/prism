@@ -142,8 +142,9 @@ pub fn swatches(ws: Workspace) -> impl IntoElement {
 
 pub fn navigator(doc: Doc) -> impl IntoElement {
     let t = use_theme();
-    let layers = doc.layers.get();
-    let preview = doc.preview.get();
+    doc.layers.track();
+    doc.preview.track();
+    doc.settled.track();
     let (w, h) = doc.size.get();
     let zoom = doc.zoom.get();
     let (pan_x, pan_y) = doc.pan.get();
@@ -174,7 +175,7 @@ pub fn navigator(doc: Doc) -> impl IntoElement {
             .h(px(box_h.min(200.)))
             .bg(t.background)
             .cursor_pointer()
-            .child(thumbnail(layers, preview, 250., None).size_full())
+            .child(thumbnail(doc, 250., None).size_full())
             .child(
                 canvas(
                     |_, _, _| (),
@@ -300,9 +301,10 @@ fn zoom_signal(doc: Doc) -> Signal<f32> {
 pub fn histogram_panel(doc: Doc) -> Component {
     component(move || {
         let channel = signal(0usize);
-        // Recomputed when the image changes, not on every render.
+        // Recomputed when the image settles (not on every mouse move of a stroke),
+        // and not on every render.
         let data = memo(move |_| {
-            doc.layers.with(|_| ());
+            doc.settled.with(|_| ());
             Rc::new(histogram(&untrack(|| doc.flattened())))
         });
         move |_, _| {
@@ -389,9 +391,9 @@ pub fn layers_panel(ws: Workspace, doc: Doc) -> Component {
         move |_, _| {
             let t = use_theme();
             let layers = doc.layers.get();
-            let preview = doc.preview.get();
+            doc.preview.track();
+            doc.settled.track();
             let active = doc.active.get();
-            let current = layers.iter().find(|l| l.id == active).cloned();
             let n = layers.len();
             let show = kind.get();
             let rows = layers
@@ -404,21 +406,9 @@ pub fn layers_panel(ws: Workspace, doc: Doc) -> Component {
                     _ => true,
                 })
                 .map(|(index, l)| {
-                    layer_row(
-                        ws,
-                        doc,
-                        l.clone(),
-                        index,
-                        n,
-                        &layers,
-                        preview.clone(),
-                        l.id == active,
-                        renaming,
-                        name,
-                        drag_from,
-                    )
+                    layer_row(ws, doc, l.clone(), index, n, l.id == active, renaming, name, drag_from)
                 });
-            let header = current.map(|l| layer_header(doc, l));
+            let header = layers.iter().find(|l| l.id == active).map(|l| layer_header(doc, l));
             let filter = |k: u8, ic: Icon, label: &'static str| {
                 icon_button(SharedString::from(format!("layers-kind-{k}")), ic, label, show == k)
                     .on_click(move |_, _, _| kind.update(|v| *v = if *v == k { 0 } else { k }))
@@ -516,11 +506,13 @@ pub fn layers_panel(ws: Workspace, doc: Doc) -> Component {
 }
 
 /// Blend mode, opacity and lock of the active layer.
-fn layer_header(doc: Doc, layer: Layer) -> Component {
+fn layer_header(doc: Doc, layer: &Layer) -> Component {
     let id = layer.id;
+    let initial_opacity = layer.opacity;
+    let initial_blend = layer.blend;
     component(move || {
-        let opacity = signal((layer.opacity * 100.).round());
-        let blend = signal(layer.blend);
+        let opacity = signal((initial_opacity * 100.).round());
+        let blend = signal(initial_blend);
         effect(move || {
             let o = (opacity.get() / 100.).clamp(0., 1.);
             untrack(|| {
@@ -602,8 +594,6 @@ fn layer_row(
     l: Layer,
     index: usize,
     count: usize,
-    all: &[Layer],
-    preview: Option<(u64, Rc<ripplet_prism::engine::Raster>)>,
     on: bool,
     renaming: Signal<Option<u64>>,
     name: Signal<String>,
@@ -635,7 +625,7 @@ fn layer_row(
             .flex_none()
             .border_1()
             .border_color(if on { hsla(0., 0., 1., 0.85) } else { t.border })
-            .child(thumbnail(all.to_vec(), preview, 40., Some(id)).size_full())
+            .child(thumbnail(doc, 40., Some(id)).size_full())
             .into_any_element()
     };
     let title: AnyElement = if renaming.get() == Some(id) {

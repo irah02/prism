@@ -658,7 +658,7 @@ fn status_bar(ws: Workspace) -> impl IntoElement {
         {
             items.push(item(format!("X {:.0}  Y {:.0}", x.floor(), y.floor())));
         }
-        if let Some((_, _, sw, sh)) = doc.selection.get().and_then(|m| m.bounds()) {
+        if let Some((_, _, sw, sh)) = doc.selection_bounds.get() {
             items.push(item(format!("Selection {sw} × {sh}")));
         }
     }
@@ -742,6 +742,24 @@ mod tests {
         drag(cx, "canvas", (0.3, 0.5), (0.7, 0.5), 8);
         assert!(painted(doc, 2) < after_paint);
         assert_eq!(doc.history.steps().len(), 2);
+    }
+
+    #[gpui::test]
+    fn multi_segment_stroke_is_one_undo_step(cx: &mut gpui::TestAppContext) {
+        let (_ws, doc, cx) = setup(cx, 400, 300);
+        let before = doc.find(2).unwrap().raster.clone();
+        drag(cx, "canvas", (0.2, 0.3), (0.8, 0.7), 30);
+        assert_eq!(doc.history.steps(), ["Brush stroke"], "many segments, one undo step");
+        let after = doc.find(2).unwrap().raster.clone();
+        let painted_after = painted(doc, 2);
+        assert!(painted_after > 500, "the multi-segment stroke painted pixels");
+        assert!(doc.history.undo());
+        assert!(Rc::ptr_eq(&doc.find(2).unwrap().raster, &before), "undo restores the before raster");
+        assert_eq!(painted(doc, 2), 0, "the layer is transparent again");
+        assert!(doc.history.redo());
+        assert_eq!(painted(doc, 2), painted_after, "redo restores the painted pixels");
+        assert_eq!(doc.find(2).unwrap().raster.data(), after.data());
+        assert_eq!(doc.history.steps(), ["Brush stroke"]);
     }
 
     #[gpui::test]
@@ -910,5 +928,48 @@ mod tests {
         .unwrap();
         assert_eq!(reply["result"]["isError"], true);
         assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("unknown blend mode"));
+    }
+
+    /// Measures the per-segment cost of a 300-segment brush stroke on a
+    /// 4000×3000 layer through the same `Doc` stroke API the canvas uses.
+    /// Run with: cargo test --release -- --ignored --nocapture brush_300_segments
+    #[test]
+    #[ignore]
+    fn brush_300_segments_on_4000x3000_layer() {
+        use std::time::Instant;
+        let ws = Workspace::new();
+        let doc = ws.new_document(None, (4000, 3000), true);
+        let id = doc.active.get_untracked();
+        let dab = ws.dab(false);
+        let spacing = ws.brush.spacing.get_untracked();
+        let segments = 300usize;
+        let before = doc.begin_stroke(id).expect("begin stroke");
+        let mut carry = 0.0;
+        let mut first = std::time::Duration::ZERO;
+        let start = Instant::now();
+        for i in 0..segments {
+            let x = 500.0 + i as f32 * 2.5;
+            let y = 500.0 + (i as f32 * 0.17).sin() * 12.0;
+            let nx = x + 2.5;
+            let ny = 500.0 + ((i + 1) as f32 * 0.17).sin() * 12.0;
+            let t = Instant::now();
+            doc.paint_stroke_segment(id, (x, y), (nx, ny), &dab, spacing, &mut carry).expect("paint segment");
+            if i == 0 {
+                first = t.elapsed();
+            }
+        }
+        let paint_elapsed = start.elapsed();
+        doc.end_stroke(id, "Brush stroke", before);
+        assert_eq!(doc.history.steps(), ["Brush stroke"]);
+        assert!(painted(doc, id) > 1000, "the stroke painted pixels");
+        let per_segment = paint_elapsed / segments as u32;
+        let rest = (paint_elapsed.saturating_sub(first)) / (segments - 1) as u32;
+        println!(
+            "brush 300 segments on 4000x3000: total {:.2} ms, {:.3} ms/segment (first {:.3} ms, rest {:.3} ms/segment)",
+            paint_elapsed.as_secs_f64() * 1000.,
+            per_segment.as_secs_f64() * 1000.,
+            first.as_secs_f64() * 1000.,
+            rest.as_secs_f64() * 1000.,
+        );
     }
 }

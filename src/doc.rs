@@ -10,7 +10,7 @@ use ripplet::gpui;
 use ripplet::prelude::*;
 use ripplet::reactive::Root;
 use ripplet::widgets::{hsv_to_hsla, parse_hex, to_hex};
-use ripplet_prism::engine::{Backdrop, Blend, Color, Dab, LayerView, Raster, flatten};
+use ripplet_prism::engine::{Backdrop, Blend, Color, Dab, LayerView, Raster, TILE, flatten};
 use ripplet_prism::filters::{Adjustment, Compiled};
 use ripplet_prism::selection::{Combine, Mask};
 
@@ -226,7 +226,15 @@ pub struct Doc {
     pub preview: Signal<Option<(u64, Rc<Raster>)>>,
     /// Bumped on every change to the image; compared with `saved`.
     pub revision: Signal<u64>,
+    /// Bumped when the image changes, but held back while a brush stroke is
+    /// open so expensive panels (histogram, thumbnails, stats) recompute once
+    /// per stroke instead of once per mouse move.
+    pub settled: Signal<u64>,
+    /// A precomputed selection bounding box, updated when the selection changes.
+    pub selection_bounds: Signal<Option<(u32, u32, u32, u32)>>,
     pub saved: Signal<u64>,
+    /// True while a brush/eraser drag is being painted.
+    stroking: Signal<bool>,
     pub zoom: Signal<f32>,
     pub pan: Signal<(f32, f32)>,
     /// Keep the image fitted to the window, until the user zooms or pans.
@@ -270,7 +278,10 @@ impl Doc {
             selection: history.track(signal(None)),
             preview: signal(None),
             revision: signal(0),
+            settled: signal(0),
+            selection_bounds: signal(None),
             saved: signal(0),
+            stroking: signal(false),
             zoom: signal(1.),
             pan: signal((0., 0.)),
             auto_fit: signal(true),
@@ -284,8 +295,23 @@ impl Doc {
             doc.layers.with(|_| ());
             doc.size.with(|_| ());
             if !std::mem::take(&mut first) {
-                untrack(|| doc.revision.update(|r| *r += 1));
+                untrack(|| {
+                    doc.revision.update(|r| *r += 1);
+                    if !doc.stroking.get_untracked() {
+                        doc.settled.update(|s| *s += 1);
+                    }
+                });
             }
+        });
+        // Selection bounds scan the mask; keep them for panels that render
+        // every frame instead of rescanning on each image change.
+        effect(move || {
+            let bounds = doc.selection.with(|s| s.as_ref().and_then(|m| m.bounds()));
+            untrack(|| {
+                if doc.selection_bounds.get_untracked() != bounds {
+                    doc.selection_bounds.set(bounds);
+                }
+            });
         });
         doc
     }
@@ -477,19 +503,37 @@ impl Doc {
         });
     }
 
+    /// Checks that `id` is a visible, unlocked pixel layer, without cloning
+    /// its raster (which would defeat copy-on-write in `paint`).
+    fn paint_target(&self, id: u64) -> Result<(), String> {
+        self.layers.with_untracked(|ls| {
+            let Some(layer) = ls.iter().find(|l| l.id == id) else {
+                return Err(format!("no layer {id}"));
+            };
+            if layer.locked {
+                return Err(format!("“{}” is locked", layer.name));
+            }
+            if !layer.visible {
+                return Err(format!("“{}” is hidden", layer.name));
+            }
+            if layer.is_adjustment() {
+                return Err(format!(
+                    "“{}” is an adjustment layer: select a pixel layer to paint",
+                    layer.name
+                ));
+            }
+            Ok(())
+        })
+    }
+
+    fn raster_rc(&self, id: u64) -> Option<Rc<Raster>> {
+        self.layers.with_untracked(|ls| ls.iter().find(|l| l.id == id).map(|l| l.raster.clone()))
+    }
+
     /// Changes a layer's pixels, limited to the selection if there is one.
     /// Fails on a locked, hidden or adjustment layer.
     pub fn paint<R>(&self, id: u64, f: impl FnOnce(&mut Raster) -> R) -> Result<R, String> {
-        let layer = self.find(id)?;
-        if layer.locked {
-            return Err(format!("“{}” is locked", layer.name));
-        }
-        if !layer.visible {
-            return Err(format!("“{}” is hidden", layer.name));
-        }
-        if layer.is_adjustment() {
-            return Err(format!("“{}” is an adjustment layer: select a pixel layer to paint", layer.name));
-        }
+        self.paint_target(id)?;
         let mask = self.selection.get_untracked();
         let mut out = None;
         self.edit_layer(id, |l| {
@@ -497,6 +541,77 @@ impl Doc {
             out = Some(ripplet_prism::selection::masked(raster, mask.as_deref(), f));
         });
         out.ok_or_else(|| format!("no layer {id}"))
+    }
+
+    /// Starts a brush/eraser stroke on layer `id` and returns its raster as
+    /// it was before the stroke (for the single undo step).
+    ///
+    /// While the stroke is open, [`settled`](Self::settled) does not advance,
+    /// so panels doing whole-image work wait for [`end_stroke`](Self::end_stroke).
+    pub fn begin_stroke(&self, id: u64) -> Result<Rc<Raster>, String> {
+        self.paint_target(id)?;
+        let before = self.raster_rc(id).ok_or_else(|| format!("no layer {id}"))?;
+        untrack(|| self.stroking.set(true));
+        Ok(before)
+    }
+
+    /// Paints one brush/eraser segment as part of an open stroke.
+    ///
+    /// Unlike [`paint`](Self::paint), no history transaction is recorded, so
+    /// the layer's raster stays uniquely owned and `Rc::make_mut` does not
+    /// copy it between segments. With a selection active only the segment's
+    /// dab bounding box is snapshotted and masked.
+    pub fn paint_stroke_segment(
+        &self,
+        id: u64,
+        from: (f32, f32),
+        to: (f32, f32),
+        dab: &Dab,
+        spacing: f32,
+        carry: &mut f32,
+    ) -> Result<(), String> {
+        self.paint_target(id)?;
+        let mask = self.selection.get_untracked();
+        let bounds = stroke_bounds(from, to, dab);
+        let mut done = false;
+        self.edit_layer(id, |l| {
+            done = true;
+            let raster = Rc::make_mut(&mut l.raster);
+            match (mask.as_deref(), bounds) {
+                (Some(mask), Some((x0, y0, x1, y1))) => {
+                    ripplet_prism::selection::masked_in_rect(raster, Some(mask), x0, y0, x1, y1, |r| {
+                        r.stroke_segment(from, to, dab, spacing, carry)
+                    });
+                }
+                _ => raster.stroke_segment(from, to, dab, spacing, carry),
+            }
+        });
+        if done { Ok(()) } else { Err(format!("no layer {id}")) }
+    }
+
+    /// Finishes a stroke started with [`begin_stroke`](Self::begin_stroke):
+    /// records one undoable step ("Brush stroke"/"Erase") if any pixel
+    /// actually changed, and lets deferred panels refresh.
+    pub fn end_stroke(&self, id: u64, label: impl Into<SharedString>, before: Rc<Raster>) {
+        if let Some(after) = self.raster_rc(id) {
+            let changed = !Rc::ptr_eq(&before, &after) && raster_differs(&before, &after);
+            if changed {
+                let undo_doc = *self;
+                let redo_doc = *self;
+                let undo_raster = before.clone();
+                let redo_raster = after.clone();
+                self.history.push(
+                    label,
+                    move || undo_doc.edit_layer(id, |l| l.raster = undo_raster.clone()),
+                    move || redo_doc.edit_layer(id, |l| l.raster = redo_raster.clone()),
+                );
+            }
+        }
+        untrack(|| {
+            self.stroking.set(false);
+            self.settled.update(|s| *s += 1);
+        });
+        self.history.seal();
     }
 
     /// Replaces every layer's pixels with `f(raster)` and the canvas size
@@ -632,6 +747,58 @@ impl Doc {
         let (px, py) = self.pan.get_untracked();
         ((p.0 - px) / z, (p.1 - py) / z)
     }
+}
+
+/// Bounding rectangle of every dab a stroke segment can touch, in pixel
+/// coordinates (end exclusive). `None` when the segment is invalid and
+/// [`Raster::stroke_segment`] will do nothing.
+fn stroke_bounds(from: (f32, f32), to: (f32, f32), dab: &Dab) -> Option<(i64, i64, i64, i64)> {
+    if !from.0.is_finite()
+        || !from.1.is_finite()
+        || !to.0.is_finite()
+        || !to.1.is_finite()
+        || !dab.radius.is_finite()
+    {
+        return None;
+    }
+    let margin = dab.radius.max(0.5) + 1.0;
+    let x0 = (from.0.min(to.0) - margin).floor() as i64;
+    let x1 = (from.0.max(to.0) + margin).ceil() as i64;
+    let y0 = (from.1.min(to.1) - margin).floor() as i64;
+    let y1 = (from.1.max(to.1) + margin).ceil() as i64;
+    Some((x0, y0, x1, y1))
+}
+
+/// Whether `after` differs from `before` in any tile whose revision changed.
+/// Tiles with equal revisions are identical by construction; comparing the
+/// changed tiles' bytes avoids scanning whichever tiles were restored (for
+/// example outside a selection) and costs O(tiles + changed pixels).
+fn raster_differs(before: &Raster, after: &Raster) -> bool {
+    if before.width() != after.width() || before.height() != after.height() {
+        return true;
+    }
+    let width = after.width() as usize;
+    let row_bytes = width * 4;
+    for ty in 0..after.tiles_y() {
+        for tx in 0..after.tiles_x() {
+            if before.tile_rev(tx, ty) == after.tile_rev(tx, ty) {
+                continue;
+            }
+            let x0 = tx * TILE;
+            let y0 = ty * TILE;
+            let x1 = (x0 + TILE).min(after.width());
+            let y1 = (y0 + TILE).min(after.height());
+            let start = x0 as usize * 4;
+            let end = x1 as usize * 4;
+            for y in y0..y1 {
+                let row = y as usize * row_bytes;
+                if before.data()[row + start..row + end] != after.data()[row + start..row + end] {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 // ===========================================================================

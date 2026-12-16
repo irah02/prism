@@ -11,45 +11,65 @@ use ripplet_prism::filters::{Adjustment, Histogram, auto_levels, histogram};
 use crate::doc::{Doc, color_hex, from_color};
 use crate::panels::{muted_label, row_label};
 
-pub fn properties(doc: Doc) -> impl IntoElement {
-    let t = use_theme();
-    let body: AnyElement = match doc.active_layer() {
-        Some(l) if l.is_adjustment() => {
-            adjustment_editor(doc, l.id, l.adjust.as_ref().expect("adjustment").adjustment.clone())
-                .into_any_element()
-        }
-        Some(l) => {
-            let (w, h) = doc.size.get();
-            let (transparent, _, mean) = l.raster.stats();
-            let painted = (w as usize * h as usize).saturating_sub(transparent);
-            div()
-                .flex()
-                .flex_col()
-                .gap_2()
-                .child(header(Icon::Image, l.name.clone()))
-                .child(row_label("Kind", div().child("Pixel layer")))
-                .child(row_label("Size", div().child(format!("{w} × {h} px"))))
-                .child(row_label(
-                    "Painted",
-                    div().child(format!("{:.1}% of pixels", painted as f32 * 100. / (w * h).max(1) as f32)),
-                ))
-                .child(row_label(
-                    "Mean colour",
+pub fn properties(doc: Doc) -> Component {
+    component(move || {
+        // Whole-layer statistics: recomputed when the image settles (at
+        // stroke end), not on every render / mouse move.
+        let stats = derived(move || {
+            let id = doc.active.get();
+            doc.settled.with(|_| ());
+            doc.layers.with_untracked(|ls| {
+                ls.iter().find(|l| l.id == id && !l.is_adjustment()).map(|l| {
+                    let (transparent, _, mean) = l.raster.stats();
+                    (transparent, mean)
+                })
+            })
+        });
+        move |_, _| {
+            let t = use_theme();
+            let body: AnyElement = match doc.active_layer() {
+                Some(l) if l.is_adjustment() => {
+                    adjustment_editor(doc, l.id, l.adjust.as_ref().expect("adjustment").adjustment.clone())
+                        .into_any_element()
+                }
+                Some(l) => {
+                    let (w, h) = doc.size.get();
+                    let (transparent, mean) = stats.get().unwrap_or((0, [0, 0, 0, 0]));
+                    let painted = (w as usize * h as usize).saturating_sub(transparent);
                     div()
                         .flex()
-                        .items_center()
+                        .flex_col()
                         .gap_2()
-                        .child(div().size(px(12.)).rounded_sm().bg(from_color(mean)))
-                        .child(color_hex(mean)),
-                ))
-                .child(div().pt_1().child(muted_label(
-                    "Add an adjustment layer from the Adjustments tab to change colours without touching pixels.",
-                )))
-                .into_any_element()
+                        .child(header(Icon::Image, l.name.clone()))
+                        .child(row_label("Kind", div().child("Pixel layer")))
+                        .child(row_label("Size", div().child(format!("{w} × {h} px"))))
+                        .child(row_label(
+                            "Painted",
+                            div().child(format!(
+                                "{:.1}% of pixels",
+                                painted as f32 * 100. / (w * h).max(1) as f32
+                            )),
+                        ))
+                        .child(row_label(
+                            "Mean colour",
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(div().size(px(12.)).rounded_sm().bg(from_color(mean)))
+                                .child(color_hex(mean)),
+                        ))
+                        .child(div().pt_1().child(muted_label(
+                            "Add an adjustment layer from the Adjustments tab to change colours without touching pixels.",
+                        )))
+                        .into_any_element()
+                }
+                None => muted_label("No layer selected").into_any_element(),
+            };
+            div().p_3().flex().flex_col().gap_2().text_color(t.text).child(body)
         }
-        None => muted_label("No layer selected").into_any_element(),
-    };
-    div().p_3().flex().flex_col().gap_2().text_color(t.text).child(body)
+    })
+    .key(("properties", doc.id as usize))
 }
 
 pub fn header(ic: Icon, title: impl Into<SharedString>) -> Div {
@@ -78,7 +98,8 @@ fn below(doc: Doc, id: u64) -> Raster {
 /// layers change (not when this layer's own settings do).
 fn histogram_below(doc: Doc, id: u64) -> Memo<Rc<Histogram>> {
     let key = derived(move || {
-        doc.layers.with(|ls| {
+        doc.settled.with(|_| ());
+        doc.layers.with_untracked(|ls| {
             let i = ls.iter().position(|l| l.id == id).unwrap_or(ls.len());
             ls[..i]
                 .iter()

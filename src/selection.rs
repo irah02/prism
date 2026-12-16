@@ -805,6 +805,68 @@ pub fn masked<R>(raster: &mut Raster, mask: Option<&Mask>, f: impl FnOnce(&mut R
     }
 }
 
+/// Like [`masked`], but `f` is known to only change pixels inside the
+/// rectangle `x0..x1`, `y0..y1` (clipped to the raster).
+///
+/// Only that rectangle is snapshotted and masked, so the cost is proportional
+/// to the rectangle rather than the whole image. Pixels outside it must be
+/// left untouched by `f` (as `stroke_segment` guarantees for its dab
+/// bounding box).
+///
+/// # Panics
+///
+/// Panics in debug builds if the mask and raster dimensions differ.
+pub fn masked_in_rect<R>(
+    raster: &mut Raster,
+    mask: Option<&Mask>,
+    x0: i64,
+    y0: i64,
+    x1: i64,
+    y1: i64,
+    f: impl FnOnce(&mut Raster) -> R,
+) -> R {
+    let Some(mask) = mask else {
+        return f(raster);
+    };
+    debug_assert_eq!(raster.width(), mask.width(), "masked_in_rect mask width mismatch");
+    debug_assert_eq!(raster.height(), mask.height(), "masked_in_rect mask height mismatch");
+    let raster_w = raster.width() as i64;
+    let raster_h = raster.height() as i64;
+    let cx0 = x0.clamp(0, raster_w);
+    let cy0 = y0.clamp(0, raster_h);
+    let cx1 = x1.clamp(0, raster_w);
+    let cy1 = y1.clamp(0, raster_h);
+    if cx0 >= cx1 || cy0 >= cy1 {
+        return f(raster);
+    }
+    let w = (cx1 - cx0) as usize;
+    let h = (cy1 - cy0) as usize;
+    let row_bytes = w * 4;
+    let stride = raster.width() as usize * 4;
+    let mut before = Vec::with_capacity(row_bytes * h);
+    {
+        let data = raster.data();
+        for y in cy0..cy1 {
+            let start = y as usize * stride + cx0 as usize * 4;
+            before.extend_from_slice(&data[start..start + row_bytes]);
+        }
+    }
+    let result = f(raster);
+    raster.map_rect(cx0, cy0, cx1, cy1, |x, y, current| {
+        let bx = x as usize - cx0 as usize;
+        let by = y as usize - cy0 as usize;
+        let i = (by * w + bx) * 4;
+        let original = [before[i], before[i + 1], before[i + 2], before[i + 3]];
+        let cov = mask.coverage(x, y);
+        if cov == 255 {
+            return None;
+        }
+        let target = if cov == 0 { original } else { masked_lerp(original, current, cov) };
+        if target == current { None } else { Some(target) }
+    });
+    result
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1184,5 +1246,26 @@ mod tests {
         assert_eq!(mask.coverage(2000, 1500), 255);
         assert_eq!(mask.coverage(0, 0), 0);
         assert!(elapsed.as_secs_f32() < 2.0, "polygon took {elapsed:?}");
+    }
+
+    #[test]
+    fn masked_in_rect_matches_masked() {
+        let mut a = Raster::filled(32, 24, [10, 20, 30, 255]);
+        let mut b = a.clone();
+        let mask = Mask::ellipse(32, 24, 16.0, 12.0, 10.0, 8.0);
+        let dab = crate::engine::Dab {
+            radius: 12.0,
+            hardness: 0.5,
+            color: [200, 50, 80, 255],
+            flow: 0.8,
+            erase: false,
+        };
+        let mut ca = 0.0;
+        let mut cb = 0.0;
+        masked(&mut a, Some(&mask), |r| r.stroke_segment((8.0, 12.0), (24.0, 12.0), &dab, 0.2, &mut ca));
+        masked_in_rect(&mut b, Some(&mask), 0, 0, 32, 24, |r| {
+            r.stroke_segment((8.0, 12.0), (24.0, 12.0), &dab, 0.2, &mut cb)
+        });
+        assert_eq!(a.data(), b.data());
     }
 }

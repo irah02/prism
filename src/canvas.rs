@@ -14,7 +14,7 @@ use ripplet_prism::engine::{Backdrop, Raster, TILE, composite_tile};
 use ripplet_prism::filters::translate;
 use ripplet_prism::selection::{Combine, Mask};
 
-use crate::doc::{Doc, Layer, Tool, Workspace, from_color, to_color};
+use crate::doc::{Doc, Tool, Workspace, from_color, to_color};
 
 /// A selection outline: line segments in document coordinates.
 type Segments = Vec<((f32, f32), (f32, f32))>;
@@ -49,6 +49,13 @@ impl CanvasState {
     }
 }
 
+/// A brush/eraser stroke in progress: one history step for the whole drag.
+struct Stroke {
+    id: u64,
+    label: &'static str,
+    before: Rc<Raster>,
+}
+
 /// State of a drag in progress.
 #[derive(Default)]
 struct Drag {
@@ -61,6 +68,8 @@ struct Drag {
     points: Vec<(f32, f32)>,
     /// Pixels of the layer being moved, as they were.
     moving: Option<(u64, Rc<Raster>)>,
+    /// The open brush/eraser stroke, if any.
+    stroke: Option<Stroke>,
 }
 
 /// What's drawn on top of the image while dragging.
@@ -104,8 +113,10 @@ pub fn canvas_view(ws: Workspace, doc: Doc, state: CanvasState) -> Component {
         move |_, _| {
             let zoom = doc.zoom.get();
             let (pan_x, pan_y) = doc.pan.get();
-            let layers = doc.layers.get();
-            let preview = doc.preview.get();
+            // Subscribe without keeping Rc clones of the layers alive in the
+            // rendered element tree (that would defeat copy-on-write painting).
+            doc.layers.track();
+            doc.preview.track();
             let (w, h) = doc.size.get();
             let backdrop = ws.backdrop.get();
             let tool = ws.tool.get();
@@ -131,6 +142,8 @@ pub fn canvas_view(ws: Workspace, doc: Doc, state: CanvasState) -> Component {
                     }
                 },
                 move |bounds, (), window, _| {
+                    let layers = doc.layers.with_untracked(Clone::clone);
+                    let preview = doc.preview.get_untracked();
                     let o = bounds.origin;
                     let views: Vec<_> = layers.iter().map(|l| l.view(preview.as_ref())).collect();
                     let mut images = images.borrow_mut();
@@ -369,28 +382,37 @@ pub fn canvas_view(ws: Workspace, doc: Doc, state: CanvasState) -> Component {
                     (Tool::Brush | Tool::Eraser, phase) => {
                         if phase == DragPhase::End {
                             d.last = None;
-                            doc.history.seal();
+                            if let Some(stroke) = d.stroke.take() {
+                                doc.end_stroke(stroke.id, stroke.label, stroke.before);
+                            } else {
+                                doc.history.seal();
+                            }
                             return;
                         }
-                        let from = if phase == DragPhase::Start {
-                            d.carry = 0.;
-                            p
-                        } else {
-                            d.last.unwrap_or(p)
-                        };
-                        d.last = Some(p);
-                        let dab = ws.dab(tool == Tool::Eraser);
-                        let spacing = ws.brush.spacing.get_untracked();
-                        let mut carry = d.carry;
                         let id = doc.active.get_untracked();
                         let label = if tool == Tool::Brush { "Brush stroke" } else { "Erase" };
-                        let result =
-                            doc.history.transact_merging(format!("stroke-{}", d.serial), label, || {
-                                doc.paint(id, |r| r.stroke_segment(from, p, &dab, spacing, &mut carry))
-                            });
-                        d.carry = carry;
                         if phase == DragPhase::Start {
-                            report(result);
+                            d.carry = 0.;
+                            d.stroke = None;
+                            match doc.begin_stroke(id) {
+                                Ok(before) => d.stroke = Some(Stroke { id, label, before }),
+                                Err(e) => report(Err(e)),
+                            }
+                        }
+                        let from = if phase == DragPhase::Start { p } else { d.last.unwrap_or(p) };
+                        d.last = Some(p);
+                        if d.stroke.is_some() {
+                            let dab = ws.dab(tool == Tool::Eraser);
+                            let spacing = ws.brush.spacing.get_untracked();
+                            let mut carry = d.carry;
+                            let result = doc.paint_stroke_segment(id, from, p, &dab, spacing, &mut carry);
+                            d.carry = carry;
+                            if phase == DragPhase::Start && result.is_err() {
+                                report(result);
+                                if let Some(stroke) = d.stroke.take() {
+                                    doc.end_stroke(stroke.id, stroke.label, stroke.before);
+                                }
+                            }
                         }
                     }
                     (Tool::Move, DragPhase::Start) => {
@@ -613,54 +635,54 @@ fn backdrop_key(b: Backdrop) -> (u8, [u8; 4]) {
 
 /// A small live picture of `layer` (or of the whole image), for the layers
 /// panel and the navigator.
-pub fn thumbnail(
-    layers: Vec<Layer>,
-    preview: Option<(u64, Rc<Raster>)>,
-    size_px: f32,
-    which: Option<u64>,
-) -> gpui::Canvas<()> {
+///
+/// The image is rebuilt from `doc.settled`, so during a brush stroke the
+/// thumbnail stays on the pre-stroke picture instead of re-rendering the whole
+/// layer on every mouse move; it catches up once when the stroke ends.
+pub fn thumbnail(doc: Doc, size_px: f32, which: Option<u64>) -> gpui::Canvas<()> {
     canvas(
         |_, _, _| (),
         move |bounds, (), window, _| {
+            let (w, h) = doc.size.get_untracked();
+            if w == 0 || h == 0 {
+                return;
+            }
+            let has_pixels = doc.layers.with_untracked(|ls| {
+                ls.iter().any(|l| which.is_none_or(|id| l.id == id) && l.raster.width() > 0)
+            });
+            if !has_pixels {
+                return;
+            }
+            let settled = doc.settled.get_untracked();
+            let preview_key = doc
+                .preview
+                .with_untracked(|p| p.as_ref().map(|(id, r)| (*id, Rc::as_ptr(r) as usize, raster_rev(r))));
+            let k = key(&(doc.id, which, size_px.to_bits(), settled, preview_key));
+            let scale =
+                (f32::from(bounds.size.width) / w as f32).min(f32::from(bounds.size.height) / h as f32);
+            let (dw, dh) = (w as f32 * scale, h as f32 * scale);
+            let dest = Bounds::new(
+                point(
+                    bounds.origin.x + (bounds.size.width - px(dw)) / 2.,
+                    bounds.origin.y + (bounds.size.height - px(dh)) / 2.,
+                ),
+                size(px(dw), px(dh)),
+            );
             THUMBS.with(|cache| {
                 let mut cache = cache.borrow_mut();
-                let views: Vec<_> = layers
-                    .iter()
-                    .filter(|l| which.is_none_or(|id| l.id == id))
-                    .map(|l| l.view(preview.as_ref()))
-                    .collect();
-                let Some(first) = views.iter().find(|v| v.raster.width() > 0) else { return };
-                let (w, h) = (first.raster.width(), first.raster.height());
-                let k = key(&(
-                    size_px.to_bits(),
-                    views
-                        .iter()
-                        .map(|v| {
-                            let revs: Vec<u64> = (0..v.raster.tiles_y())
-                                .flat_map(|ty| (0..v.raster.tiles_x()).map(move |tx| (tx, ty)))
-                                .map(|(tx, ty)| v.raster.tile_rev(tx, ty))
-                                .collect();
-                            (
-                                revs,
-                                v.adjust.map_or(0, |a| a as *const _ as usize),
-                                v.opacity.to_bits(),
-                                v.blend,
-                                v.visible,
-                            )
-                        })
-                        .collect::<Vec<_>>(),
-                ));
-                let scale =
-                    (f32::from(bounds.size.width) / w as f32).min(f32::from(bounds.size.height) / h as f32);
-                let (dw, dh) = (w as f32 * scale, h as f32 * scale);
-                let dest = Bounds::new(
-                    point(
-                        bounds.origin.x + (bounds.size.width - px(dw)) / 2.,
-                        bounds.origin.y + (bounds.size.height - px(dh)) / 2.,
-                    ),
-                    size(px(dw), px(dh)),
-                );
                 cache.paint_in(window, k, dest, || {
+                    let layers = doc.layers.get_untracked();
+                    let preview = doc.preview.get_untracked();
+                    let views: Vec<_> = layers
+                        .iter()
+                        .filter(|l| which.is_none_or(|id| l.id == id))
+                        .map(|l| l.view(preview.as_ref()))
+                        .collect();
+                    let first = views.iter().find(|v| v.raster.width() > 0)?;
+                    let (w, h) = (first.raster.width(), first.raster.height());
+                    if w == 0 || h == 0 {
+                        return None;
+                    }
                     let flat = if views.len() == 1 && views[0].adjust.is_none() {
                         (*views[0].raster).clone()
                     } else {
@@ -682,6 +704,19 @@ pub fn thumbnail(
             });
         },
     )
+}
+
+/// A cheap content fingerprint of a raster for thumbnail cache keys: every
+/// tile revision mixed together. O(tiles), never O(pixels).
+fn raster_rev(raster: &Raster) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for ty in 0..raster.tiles_y() {
+        for tx in 0..raster.tiles_x() {
+            hash ^= raster.tile_rev(tx, ty);
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+    }
+    hash
 }
 
 thread_local! {
