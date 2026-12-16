@@ -26,8 +26,11 @@ A layered image editor in the style of pro suites, built with
 Prebuilt binaries are on the [releases page](https://github.com/irah02/prism/releases):
 
 * **Windows**: `Prism-windows-x86_64.zip`, then run `prism.exe`.
-* **macOS** (Apple Silicon and Intel): `Prism-macos-universal.zip`. It isn't notarized, so the
-  first time, right-click `Prism.app`, choose Open, and confirm.
+* **macOS** (Apple Silicon and Intel): `Prism-macos-universal.zip`. The app isn't notarized by
+  Apple, so macOS blocks it the first time. Move `Prism.app` to Applications and try to open it,
+  then go to **System Settings → Privacy & Security** and click **Open Anyway**. Or run
+  `xattr -dr com.apple.quarantine /Applications/Prism.app` once (this also fixes a "damaged"
+  message).
 * **Linux**: `Prism-linux-x86_64.AppImage`: `chmod +x` it and run it.
 
 ## Build
