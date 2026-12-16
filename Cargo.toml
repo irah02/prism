@@ -29,3 +29,8 @@ gpui = { version = "0.3.0", features = ["test-support"] }
 # GPUI is slow unoptimised; keep debug builds smooth.
 [profile.dev.package."*"]
 opt-level = 2
+
+# GPUI's macOS backend renders no text without `font-kit`, which Ripplet 1.1.0
+# doesn't enable. Remove once Ripplet enables it.
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform = { version = "0.3.0", features = ["font-kit"] }
