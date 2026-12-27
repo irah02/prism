@@ -1,7 +1,7 @@
 [package]
 name = "prism"
 description = "Prism: a layered paint and image editor built on Ripplet"
-version = "0.1.1"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.100"
 license = "MIT OR Apache-2.0"
@@ -17,7 +17,7 @@ name = "prism"
 path = "src/main.rs"
 
 [dependencies]
-ripplet = "2"
+ripplet = "2.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }

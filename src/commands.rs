@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::{Arc, Mutex};
 
 use ripplet::command::Value;
 use ripplet::dialogs::{OpenDialog, open, save};
@@ -13,7 +14,7 @@ use ripplet_prism::selection::{Combine, Mask};
 
 use crate::canvas::CanvasState;
 use crate::dialogs::{Dialog, FILTERS, apply_filter};
-use crate::doc::{Doc, Layer, Tool, Workspace, color_hex, from_color, parse_color, to_color};
+use crate::doc::{Doc, Layer, Snapshot, Tool, Workspace, color_hex, from_color, parse_color, to_color};
 use crate::safety::Safety;
 
 fn point(v: &Value) -> Result<(f32, f32), String> {
@@ -91,7 +92,7 @@ pub fn open_image(ws: Workspace, name: String, raster: Raster) -> Doc {
         locked: false,
         opacity: 1.,
         blend: Blend::Normal,
-        raster: Rc::new(raster),
+        raster: Arc::new(raster),
         adjust: None,
     };
     ws.open(name, size, vec![layer], None)
@@ -135,22 +136,140 @@ fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
     })
 }
 
-/// Saves `doc` as `.prism` at `path`.
+/// The number of the latest save written to each file ([`Workspace::next_save`]).
+static WRITTEN: Mutex<Vec<(PathBuf, u64)>> = Mutex::new(Vec::new());
+
+/// [`write_file`], unless a later save of the same file is already there.
+fn write_save(path: &Path, bytes: &[u8], save: u64) -> Result<(), String> {
+    // Held while writing: saves of one file must not overlap.
+    let mut written = WRITTEN.lock().unwrap_or_else(|e| e.into_inner());
+    let known = written.iter_mut().find(|(p, _)| p == path);
+    if known.as_ref().is_some_and(|(_, last)| *last > save) {
+        return Ok(());
+    }
+    write_file(path, bytes)?;
+    match known {
+        Some((_, last)) => *last = save,
+        None => written.push((path.to_path_buf(), save)),
+    }
+    Ok(())
+}
+
+/// Counts as a file being written until dropped.
+struct Writing(Workspace);
+
+impl Writing {
+    fn start(ws: Workspace) -> Writing {
+        ws.writing.update(|n| *n += 1);
+        Writing(ws)
+    }
+}
+
+impl Drop for Writing {
+    fn drop(&mut self) {
+        self.0.writing.update(|n| *n -= 1);
+    }
+}
+
+/// A file to write: everything it needs, so that it can happen in the
+/// background while the document is changed or closed.
+struct Job {
+    doc: Doc,
+    path: PathBuf,
+    shot: Snapshot,
+    save: u64,
+    /// A flattened image rather than the document itself.
+    export: bool,
+}
+
+impl Job {
+    fn save(ws: Workspace, doc: Doc, path: &Path) -> Job {
+        let path = if path.extension().is_some_and(|e| e == "prism") {
+            path.to_path_buf()
+        } else {
+            path.with_extension("prism")
+        };
+        Job { doc, path, shot: doc.snapshot(), save: ws.next_save(), export: false }
+    }
+
+    fn export(ws: Workspace, doc: Doc, path: &Path) -> Job {
+        Job { doc, path: path.to_path_buf(), shot: doc.snapshot(), save: ws.next_save(), export: true }
+    }
+
+    /// The slow part, on any thread.
+    fn write(shot: &Snapshot, path: &Path, save: u64, export: bool) -> Result<(), String> {
+        let bytes = if export { encode_image(shot, path)? } else { crate::format::encode(shot) };
+        write_save(path, &bytes, save)
+    }
+
+    /// Notes in the app that the file is written.
+    fn finish(ws: Workspace, doc: Doc, path: &Path, revision: u64, save: u64, export: bool) {
+        if export {
+            ws.say(format!("Exported {}", file_name(path)));
+            return;
+        }
+        ws.remember_file(path);
+        ws.say(format!("Saved {}", file_name(path)));
+        // It may be closed by now, or saved again since.
+        if ws.find(doc.id).is_err() || doc.last_save.get_untracked() > save {
+            return;
+        }
+        batch(|| {
+            doc.last_save.set(save);
+            doc.path.set(Some(path.to_path_buf()));
+            doc.name.set(file_name(path));
+            doc.mark_saved(revision);
+        });
+    }
+
+    fn run(self, ws: Workspace) -> Result<PathBuf, String> {
+        let Job { doc, path, shot, save, export } = self;
+        Job::write(&shot, &path, save, export)?;
+        Job::finish(ws, doc, &path, shot.revision, save, export);
+        Ok(path)
+    }
+
+    fn run_in_background(self, ws: Workspace) -> impl Future<Output = Result<PathBuf, String>> + use<> {
+        let Job { doc, path, shot, save, export } = self;
+        ws.say(format!("{} {}…", if export { "Exporting" } else { "Saving" }, file_name(&path)));
+        // Counted from now on, not from when the future is first polled.
+        let writing = Writing::start(ws);
+        let revision = shot.revision;
+        let file = path.clone();
+        let written = spawn_background(async move { Job::write(&shot, &file, save, export) });
+        async move {
+            let result = written.await;
+            match &result {
+                Ok(()) => Job::finish(ws, doc, &path, revision, save, export),
+                Err(e) => ws.say(e.clone()),
+            }
+            // Last: whoever waits for this sees the document saved.
+            drop(writing);
+            result.map(|()| path)
+        }
+    }
+}
+
+/// Saves `doc` as `.prism` at `path`, before returning: for agents, which
+/// need the result.
 pub fn save_to(ws: Workspace, doc: Doc, path: &Path) -> Result<PathBuf, String> {
-    let path = if path.extension().is_some_and(|e| e == "prism") {
-        path.to_path_buf()
-    } else {
-        path.with_extension("prism")
-    };
-    write_file(&path, &crate::format::encode(&doc))?;
-    batch(|| {
-        doc.path.set(Some(path.clone()));
-        doc.name.set(path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
-        doc.mark_saved();
-    });
-    ws.remember_file(&path);
-    ws.say(format!("Saved {}", file_name(&path)));
-    Ok(path)
+    Job::save(ws, doc, path).run(ws)
+}
+
+/// Saves `doc` as it is now, while the window stays usable.
+pub fn save_later(
+    ws: Workspace,
+    doc: Doc,
+    path: &Path,
+) -> impl Future<Output = Result<PathBuf, String>> + use<> {
+    Job::save(ws, doc, path).run_in_background(ws)
+}
+
+/// Resolves once no file is being written.
+pub async fn writing_done(ws: Workspace) {
+    while ws.writing.get_untracked() > 0 {
+        sleep(std::time::Duration::from_millis(30)).await;
+    }
 }
 
 fn encode(
@@ -172,35 +291,39 @@ fn encode(
     Ok(out.into_inner())
 }
 
-/// Exports the flattened image (PNG, JPEG or WebP by extension).
-pub fn export_to(ws: Workspace, doc: Doc, path: &Path) -> Result<PathBuf, String> {
-    let flat = doc.flattened();
+/// The flattened image as PNG, JPEG or WebP, by `path`'s extension.
+fn encode_image(shot: &Snapshot, path: &Path) -> Result<Vec<u8>, String> {
+    use image::{ExtendedColorType::*, ImageFormat};
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png").to_lowercase();
-    let bytes = match ext.as_str() {
-        "png" => flat.to_png(),
-        "webp" => encode(
-            flat.data(),
-            flat.width(),
-            flat.height(),
-            image::ExtendedColorType::Rgba8,
-            image::ImageFormat::WebP,
-        )?,
+    if !["png", "webp", "jpg", "jpeg"].contains(&ext.as_str()) {
+        return Err(format!("can't export .{ext}: use png, jpg or webp"));
+    }
+    let flat = shot.flattened();
+    let (w, h) = (flat.width(), flat.height());
+    match ext.as_str() {
+        "png" => Ok(flat.to_png()),
+        "webp" => encode(flat.data(), w, h, Rgba8, ImageFormat::WebP),
         // JPEG has no transparency: what's see-through becomes white.
-        "jpg" | "jpeg" => {
-            let rgb = flat.to_rgb_over([255; 3]);
-            encode(
-                &rgb,
-                flat.width(),
-                flat.height(),
-                image::ExtendedColorType::Rgb8,
-                image::ImageFormat::Jpeg,
-            )?
+        _ => encode(&flat.to_rgb_over([255; 3]), w, h, Rgb8, ImageFormat::Jpeg),
+    }
+}
+
+/// Exports the flattened image (PNG, JPEG or WebP by extension), before
+/// returning.
+pub fn export_to(ws: Workspace, doc: Doc, path: &Path) -> Result<PathBuf, String> {
+    Job::export(ws, doc, path).run(ws)
+}
+
+/// Exports in the background, and says how it went.
+fn export_later(ws: Workspace, doc: Doc, path: &Path) {
+    let job = Job::export(ws, doc, path).run_in_background(ws);
+    spawn_local(async move {
+        match job.await {
+            Ok(p) => toast::success(format!("Exported {}", p.display())),
+            Err(e) => toast::error(e),
         }
-        other => return Err(format!("can't export .{other}: use png, jpg or webp")),
-    };
-    write_file(path, &bytes)?;
-    ws.say(format!("Exported {}", file_name(path)));
-    Ok(path.to_path_buf())
+    })
+    .detach();
 }
 
 pub fn pictures_dir() -> PathBuf {
@@ -280,6 +403,11 @@ pub fn register(ws: Workspace, canvas: CanvasState, dialog: Signal<Option<Dialog
             .run_with(move |args| {
                 let doc = ws.require()?;
                 match args.opt::<String>("path")?.map(PathBuf::from).or_else(|| doc.path.get_untracked()) {
+                    Some(path) if from_person() => {
+                        let saved = save_later(ws, doc, &path);
+                        spawn_local(async move { saved.await.map_err(toast::error) }).detach();
+                        Ok(Value::Null)
+                    }
                     Some(path) => Ok(Value::String(save_to(ws, doc, &path)?.display().to_string())),
                     None if !from_person() => {
                         let name = doc.name.get_untracked().replace(['/', '\\'], "-");
@@ -304,7 +432,8 @@ pub fn register(ws: Workspace, canvas: CanvasState, dialog: Signal<Option<Dialog
                 let name = doc.file_name();
                 spawn_local(async move {
                     if let Some(path) = save(pictures_dir(), Some(&name)).await
-                        && let Err(e) = save_to(ws, doc, &path)
+                        && ws.find(doc.id).is_ok()
+                        && let Err(e) = save_later(ws, doc, &path).await
                     {
                         toast::error(e);
                     }
@@ -324,6 +453,10 @@ pub fn register(ws: Workspace, canvas: CanvasState, dialog: Signal<Option<Dialog
                 let doc = ws.require()?;
                 let base = doc.name.get_untracked().trim_end_matches(".prism").replace(['/', '\\'], "-");
                 match args.opt::<String>("path")? {
+                    Some(p) if from_person() => {
+                        export_later(ws, doc, Path::new(&p));
+                        Ok(Value::Null)
+                    }
                     Some(p) => Ok(Value::String(export_to(ws, doc, Path::new(&p))?.display().to_string())),
                     None if !from_person() => {
                         let path = pictures_dir().join(format!("{base}-{}.png", stamp()));
@@ -332,11 +465,10 @@ pub fn register(ws: Workspace, canvas: CanvasState, dialog: Signal<Option<Dialog
                     None => {
                         let name = format!("{base}.png");
                         spawn_local(async move {
-                            if let Some(path) = save(pictures_dir(), Some(&name)).await {
-                                match export_to(ws, doc, &path) {
-                                    Ok(p) => toast::success(format!("Exported {}", p.display())),
-                                    Err(e) => toast::error(e),
-                                };
+                            if let Some(path) = save(pictures_dir(), Some(&name)).await
+                                && ws.find(doc.id).is_ok()
+                            {
+                                export_later(ws, doc, &path);
                             }
                         })
                         .detach();
@@ -354,8 +486,7 @@ pub fn register(ws: Workspace, canvas: CanvasState, dialog: Signal<Option<Dialog
             .run_with(move |_| {
                 let doc = ws.require()?;
                 let name = doc.name.get_untracked().trim_end_matches(".prism").replace(['/', '\\'], "-");
-                let p = export_to(ws, doc, &pictures_dir().join(format!("{name}-{}.png", stamp())))?;
-                toast::success(format!("Exported {}", p.display()));
+                export_later(ws, doc, &pictures_dir().join(format!("{name}-{}.png", stamp())));
                 Ok(Value::Null)
             }),
     );

@@ -1,8 +1,11 @@
 //! Copy, cut and paste, with other apps too: images travel as PNG.
 
+use std::rc::Rc;
+
 use ripplet::command::Value;
 use ripplet::gpui::{AsyncApp, ClipboardEntry, ClipboardItem, Image, ImageFormat};
 use ripplet::prelude::*;
+use ripplet::ui::{Variant, button};
 use ripplet_prism::engine::Raster;
 use ripplet_prism::filters::crop;
 use ripplet_prism::selection::Mask;
@@ -32,8 +35,9 @@ fn cut_out(raster: &Raster, mask: Option<&Mask>) -> Option<Copied> {
     Some(Copied { raster: part, at: (x, y) })
 }
 
-pub fn register(ws: Workspace, app: AsyncApp) {
-    let last: Signal<Option<std::rc::Rc<Copied>>> = signal(None);
+pub fn register(ws: Workspace, app: AsyncApp) -> Question {
+    let question = Question::new(ws);
+    let last: Signal<Option<Rc<Copied>>> = signal(None);
     let has_doc = move || ws.doc().is_some();
     let copy = {
         let app = app.clone();
@@ -95,7 +99,7 @@ pub fn register(ws: Workspace, app: AsyncApp) {
             let app = app.clone();
             spawn_local(async move {
                 let item = app.update(|cx| cx.read_from_clipboard());
-                if let Err(e) = paste_item(ws, item, last.get_untracked().as_deref(), into_new) {
+                if let Err(e) = paste_item(ws, question, item, last.get_untracked().as_deref(), into_new) {
                     toast::error(e);
                 }
             })
@@ -106,10 +110,12 @@ pub fn register(ws: Workspace, app: AsyncApp) {
     command::register(
         edit("document.from-clipboard", "New from Clipboard", "mod-alt-n").category("File").run(paste(true)),
     );
+    question
 }
 
 fn paste_item(
     ws: Workspace,
+    question: Question,
     item: Option<ClipboardItem>,
     last: Option<&Copied>,
     into_new: bool,
@@ -131,33 +137,125 @@ fn paste_item(
             open_image(ws, "Pasted image".into(), raster);
             return Ok(());
         };
-        place(ws, doc, &raster, last.filter(|c| c.raster.data() == raster.data()).map(|c| c.at));
+        let (w, h) = doc.dims();
+        if raster.width() > w || raster.height() > h {
+            question.ask(doc, raster);
+            return Ok(());
+        }
+        place(ws, doc, &raster, last.filter(|c| c.raster.data() == raster.data()).map(|c| c.at), false);
         return Ok(());
     }
     Err(NOTHING.into())
 }
 
-/// Adds `image` as a new layer at `at`, or centred (on the selection, if
-/// there is one).
-fn place(ws: Workspace, doc: Doc, image: &Raster, at: Option<(u32, u32)>) {
-    let (w, h) = doc.dims();
-    let (iw, ih) = (image.width(), image.height());
-    let (x, y) = at.map_or_else(
-        || {
-            let (sx, sy, sw, sh) = doc.selection_bounds.get_untracked().unwrap_or((0, 0, w, h));
-            let centre = |start: u32, len: u32, size: u32| start as i64 + (len as i64 - size as i64) / 2;
-            (centre(sx, sw, iw), centre(sy, sh, ih))
-        },
-        |(x, y)| (x as i64, y as i64),
-    );
-    let layer = Raster::placed(image, w, h, x, y);
-    doc.history.transact("Paste", || {
-        doc.deselect();
-        doc.add_layer(None, Some(layer));
-    });
-    if iw > w || ih > h {
-        ws.say(format!("Pasted {iw} × {ih} px, cut to the canvas. New from Clipboard keeps all of it."));
-    } else {
-        ws.say(format!("Pasted {iw} × {ih} px"));
+/// An image larger than the canvas, waiting for an answer.
+struct Large {
+    doc: Doc,
+    image: Raster,
+}
+
+/// The question what to do with a pasted image larger than the canvas.
+#[derive(Clone, Copy)]
+pub struct Question {
+    ws: Workspace,
+    open: Signal<bool>,
+    large: Signal<Option<Rc<Large>>>,
+}
+
+impl Question {
+    fn new(ws: Workspace) -> Question {
+        let this = Question { ws, open: signal(false), large: signal(None) };
+        effect(move || {
+            // Also when dismissed with Escape: don't keep the pixels.
+            if !this.open.get() {
+                this.large.set_always(None);
+            }
+        });
+        this
     }
+
+    fn ask(&self, doc: Doc, image: Raster) {
+        batch(|| {
+            self.large.set_always(Some(Rc::new(Large { doc, image })));
+            self.open.set(true);
+        });
+    }
+
+    fn answer(&self, enlarge: bool) {
+        if let Some(large) = self.large.get_untracked()
+            && self.ws.find(large.doc.id).is_ok()
+        {
+            place(self.ws, large.doc, &large.image, None, enlarge);
+        }
+        self.open.set(false);
+    }
+
+    /// The dialog, mounted once at the root.
+    pub fn dialog(&self) -> impl IntoElement {
+        let this = *self;
+        modal(self.open, "Paste a larger image", move || {
+            let t = use_theme();
+            let Some(large) = this.large.get() else { return div() };
+            let (w, h) = large.doc.dims();
+            let (iw, ih) = (large.image.width(), large.image.height());
+            div()
+                .w(px(440.))
+                .flex()
+                .flex_col()
+                .gap_3()
+                .child(format!("The image is {iw} × {ih} px, the canvas {w} × {h} px."))
+                .child(
+                    div()
+                        .text_color(t.muted)
+                        .child("Enlarge the canvas to keep all of it, or cut off what doesn't fit."),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .justify_end()
+                        .gap_2()
+                        .pt_2()
+                        .child(
+                            button("paste-cancel", "Cancel", Variant::Ghost)
+                                .on_click(move |_, _, _| this.open.set(false)),
+                        )
+                        .child(
+                            button("paste-cut", "Cut off", Variant::Ghost)
+                                .on_click(move |_, _, _| this.answer(false)),
+                        )
+                        .child(
+                            button("paste-enlarge", "Enlarge canvas", Variant::Primary)
+                                .on_click(move |_, _, _| this.answer(true)),
+                        ),
+                )
+        })
+    }
+}
+
+/// Adds `image` as a new layer at `at`, or centred (on the selection, if
+/// there is one). `enlarge` first grows the canvas around its middle until
+/// the image fits.
+fn place(ws: Workspace, doc: Doc, image: &Raster, at: Option<(u32, u32)>, enlarge: bool) {
+    let (iw, ih) = (image.width(), image.height());
+    doc.history.transact("Paste", || {
+        if enlarge {
+            let (w, h) = doc.dims();
+            let (nw, nh) = (w.max(iw), h.max(ih));
+            let (x, y) = ((nw - w) as i64 / 2, (nh - h) as i64 / 2);
+            doc.transform((nw, nh), |layer| Raster::placed(layer, nw, nh, x, y));
+        }
+        let (w, h) = doc.dims();
+        let (x, y) = at.map_or_else(
+            || {
+                let selected = doc.selection.get_untracked().and_then(|m| m.bounds());
+                let (sx, sy, sw, sh) = selected.unwrap_or((0, 0, w, h));
+                let centre = |start: u32, len: u32, size: u32| start as i64 + (len as i64 - size as i64) / 2;
+                (centre(sx, sw, iw), centre(sy, sh, ih))
+            },
+            |(x, y)| (x as i64, y as i64),
+        );
+        doc.deselect();
+        doc.add_layer(None, Some(Raster::placed(image, w, h, x, y)));
+    });
+    ws.say(format!("Pasted {iw} × {ih} px"));
 }

@@ -93,7 +93,7 @@ fn app(ws: Workspace) -> Component {
         let dialog = signal(None::<Dialog>);
         dialogs::remember(ws);
         commands::register(ws, canvas, dialog, safety);
-        clipboard::register(ws, cx.to_async());
+        let large_paste = clipboard::register(ws, cx.to_async());
         app_menus(cx, move || menus(ws));
         let right = persisted("panels-width", 376f32);
         let top_h = persisted("panels-top", 300f32);
@@ -165,6 +165,7 @@ fn app(ws: Workspace) -> Component {
                 .child(status_bar(ws))
                 .child(dialogs::dialogs(ws, dialog))
                 .child(safety.dialog())
+                .child(large_paste.dialog())
                 .child(command_palette())
                 .child(finish_thumbnails())
         }
@@ -723,7 +724,7 @@ mod tests {
     use ripplet::gpui;
     use ripplet::testing::{click, drag, mount_app, press, settle};
     use ripplet_prism::engine::Blend;
-    use std::rc::Rc;
+    use std::sync::Arc;
 
     fn painted(doc: Doc, id: u64) -> usize {
         let (w, h) = doc.dims();
@@ -767,7 +768,7 @@ mod tests {
         assert_eq!(painted(doc, 1), 400 * 300, "the background is untouched");
         assert_eq!(doc.history.steps(), ["Brush stroke"], "one undo step per stroke");
         doc.history.undo();
-        assert!(Rc::ptr_eq(&doc.find(2).unwrap().raster, &before), "undo restores the same pixels");
+        assert!(Arc::ptr_eq(&doc.find(2).unwrap().raster, &before), "undo restores the same pixels");
 
         // Tools switch by key; the eraser is a separate undo step.
         drag(cx, "canvas", (0.3, 0.5), (0.7, 0.5), 8);
@@ -789,7 +790,7 @@ mod tests {
         let painted_after = painted(doc, 2);
         assert!(painted_after > 500, "the multi-segment stroke painted pixels");
         assert!(doc.history.undo());
-        assert!(Rc::ptr_eq(&doc.find(2).unwrap().raster, &before), "undo restores the before raster");
+        assert!(Arc::ptr_eq(&doc.find(2).unwrap().raster, &before), "undo restores the before raster");
         assert_eq!(painted(doc, 2), 0, "the layer is transparent again");
         assert!(doc.history.redo());
         assert_eq!(painted(doc, 2), painted_after, "redo restores the painted pixels");
@@ -868,7 +869,7 @@ mod tests {
 
     #[gpui::test]
     fn documents_save_and_load_with_layers(cx: &mut gpui::TestAppContext) {
-        let (ws, doc, _cx) = setup(cx, 80, 60);
+        let (ws, doc, cx) = setup(cx, 80, 60);
         let ellipse =
             Args::new().with("cx", 40).with("cy", 30).with("rx", 10).with("ry", 10).with("color", "#00ff00");
         command::run("draw.ellipse", ellipse).unwrap();
@@ -877,7 +878,8 @@ mod tests {
         command::run("layer.new-adjustment", Args::new().with("adjustment", posterize)).unwrap();
         let path = std::env::temp_dir().join(format!("prism-test-{}.prism", std::process::id()));
         command::run("document.save", Args::new().with("path", path.display().to_string())).unwrap();
-        assert!(!doc.dirty());
+        settle(cx);
+        assert!(!untrack(|| doc.dirty()));
         let loaded = commands::open_path(ws, &path).unwrap();
         std::fs::remove_file(&path).ok();
         assert_eq!(loaded.dims(), (80, 60));
@@ -908,7 +910,7 @@ mod tests {
         assert_eq!(id, 2);
         assert_ne!(preview.data(), painted_before.data(), "the preview is blurred");
         assert!(
-            Rc::ptr_eq(&doc.find(2).unwrap().raster, &painted_before),
+            Arc::ptr_eq(&doc.find(2).unwrap().raster, &painted_before),
             "the layer is untouched until Apply"
         );
         click(cx, "dialog-ok");
@@ -1118,13 +1120,30 @@ mod tests {
         assert_eq!(new.dims(), (30, 10));
         assert_eq!(new.find(1).unwrap().raster.pixel(0, 0), [255; 4], "the white background, too");
 
-        // An image from another app is centred, and cut to the canvas.
+        // An image from another app is centred. Larger than the canvas, it
+        // asks first.
         let image = ripplet_prism::engine::Raster::filled(40, 4, [0, 0, 255, 255]).to_png();
         let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, image);
         cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image));
         press(cx, "ctrl-v");
         settle(cx);
+        press(cx, "escape");
+        assert!(!ripplet::testing::exists(cx, "paste-cut"));
+        assert_eq!(new.layers.get_untracked().len(), 1, "Escape pastes nothing");
+        press(cx, "ctrl-v");
+        settle(cx);
+        click(cx, "paste-enlarge");
+        assert_eq!(new.dims(), (40, 10));
+        assert_eq!(painted(new, new.active.get_untracked()), 40 * 4, "all of it");
+        let old = new.find(1).unwrap().raster;
+        assert_eq!((old.pixel(4, 0)[3], old.pixel(5, 0)[3]), (0, 255), "the image stays in the middle");
+        press(cx, "ctrl-z");
+        assert_eq!((new.dims(), new.layers.get_untracked().len()), ((30, 10), 1), "one undo step");
+        press(cx, "ctrl-v");
+        settle(cx);
+        click(cx, "paste-cut");
         let layer = new.active_layer().unwrap();
+        assert_eq!(new.dims(), (30, 10));
         assert_eq!(painted(new, layer.id), 30 * 4);
         assert_eq!((layer.raster.pixel(0, 3)[3], layer.raster.pixel(0, 2)[3]), (255, 0));
         // Text isn't an image: it says so instead of doing nothing.
@@ -1158,6 +1177,51 @@ mod tests {
         command::run("image.invert", Args::new()).unwrap();
         assert!(commands::save_to(ws, again, &folder.0.join("no/such/folder.prism")).is_err());
         assert!(untrack(|| again.dirty()));
+    }
+
+    /// Saving works on a copy: what changes meanwhile is still unsaved, and
+    /// quitting waits for the file.
+    #[gpui::test]
+    fn saving_in_the_background_loses_nothing(cx: &mut gpui::TestAppContext) {
+        let folder = Folder::new("background");
+        let (ws, doc, cx) = setup(cx, 100, 80);
+        let path = folder.0.join("a.prism");
+        scribble();
+        let old = doc.find(2).unwrap().raster;
+        let first = commands::save_later(ws, doc, &path);
+        // Painted while the first save is still on its way.
+        command::run("draw.rect", Args::new().with("x", 0).with("y", 0).with("w", 100).with("h", 80))
+            .unwrap();
+        cx.update(|_, _| spawn_local(async move { first.await.unwrap() }).detach());
+        settle(cx);
+        assert!(untrack(|| doc.dirty()), "the second change isn't saved");
+        assert_eq!(doc.path.get_untracked(), Some(path.clone()));
+        let on_disk = crate::format::decode(&std::fs::read(&path).unwrap()).unwrap();
+        assert!(on_disk.layers[1].raster.data() == old.data(), "saved as it was when asked");
+
+        // A slow older save finishing last changes nothing.
+        let older = commands::save_later(ws, doc, &path);
+        scribble();
+        command::run("layer.new", Args::new()).unwrap();
+        commands::save_to(ws, doc, &path).unwrap();
+        assert!(!untrack(|| doc.dirty()));
+        cx.update(|_, _| spawn_local(async move { older.await.unwrap() }).detach());
+        settle(cx);
+        assert!(!untrack(|| doc.dirty()));
+        let on_disk = crate::format::decode(&std::fs::read(&path).unwrap()).unwrap();
+        assert_eq!(on_disk.layers.len(), 3, "the newer one is still there");
+
+        // The window closes once the file is written, without a question.
+        scribble();
+        settle(cx);
+        cx.update(|_, _| command::run("document.save", Args::new()).unwrap());
+        assert_eq!(ws.writing.get_untracked(), 1, "on its way");
+        cx.update(|_, _| command::run("document.close", Args::new()).unwrap());
+        assert!(ws.find(doc.id).is_ok(), "waits");
+        cx.executor().advance_clock(std::time::Duration::from_secs(1));
+        settle(cx);
+        assert!(!ripplet::testing::exists(cx, "unsaved-save"), "it was being saved");
+        assert!(ws.find(doc.id).is_err(), "closed");
     }
 
     #[gpui::test]

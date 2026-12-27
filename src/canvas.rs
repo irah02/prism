@@ -3,6 +3,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Duration;
 
 use ripplet::gpui::{
@@ -53,7 +54,7 @@ impl CanvasState {
 struct Stroke {
     id: u64,
     label: &'static str,
-    before: Rc<Raster>,
+    before: Arc<Raster>,
 }
 
 /// State of a drag in progress.
@@ -67,7 +68,7 @@ struct Drag {
     /// Lasso points, document coordinates.
     points: Vec<(f32, f32)>,
     /// Pixels of the layer being moved, as they were.
-    moving: Option<(u64, Rc<Raster>)>,
+    moving: Option<(u64, Arc<Raster>)>,
     /// The open brush/eraser stroke, if any.
     stroke: Option<Stroke>,
 }
@@ -102,6 +103,10 @@ pub fn canvas_view(ws: Workspace, doc: Doc, state: CanvasState) -> Component {
         spawn_local(async move {
             loop {
                 sleep(Duration::from_millis(140)).await;
+                // The view or its document may have been closed meanwhile.
+                if !ants.is_alive() || !doc.selection.is_alive() {
+                    return;
+                }
                 if untrack(|| doc.selection.with(Option::is_some)) {
                     ants.update(|a| *a = a.wrapping_add(1));
                 }
@@ -427,7 +432,7 @@ pub fn canvas_view(ws: Workspace, doc: Doc, state: CanvasState) -> Component {
                         if let Some((id, original)) = d.moving.clone() {
                             let (dx, dy) = ((p.0 - start.0).round() as i32, (p.1 - start.1).round() as i32);
                             doc.history.transact_merging(format!("move-{}", d.serial), "Move", || {
-                                doc.edit_layer(id, |l| l.raster = Rc::new(translate(&original, dx, dy)))
+                                doc.edit_layer(id, |l| l.raster = Arc::new(translate(&original, dx, dy)))
                             });
                         }
                     }
@@ -656,7 +661,7 @@ pub fn thumbnail(doc: Doc, size_px: f32, which: Option<u64>) -> gpui::Canvas<()>
             let settled = doc.settled.get_untracked();
             let preview_key = doc
                 .preview
-                .with_untracked(|p| p.as_ref().map(|(id, r)| (*id, Rc::as_ptr(r) as usize, raster_rev(r))));
+                .with_untracked(|p| p.as_ref().map(|(id, r)| (*id, Arc::as_ptr(r) as usize, raster_rev(r))));
             let k = key(&(doc.id, which, size_px.to_bits(), settled, preview_key));
             let scale =
                 (f32::from(bounds.size.width) / w as f32).min(f32::from(bounds.size.height) / h as f32);

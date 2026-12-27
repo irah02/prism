@@ -5,6 +5,7 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use ripplet::gpui;
 use ripplet::prelude::*;
@@ -25,9 +26,9 @@ pub struct Adjust {
 }
 
 impl Adjust {
-    pub fn new(adjustment: Adjustment) -> Rc<Adjust> {
+    pub fn new(adjustment: Adjustment) -> Arc<Adjust> {
         let compiled = adjustment.compile();
-        Rc::new(Adjust { adjustment, compiled })
+        Arc::new(Adjust { adjustment, compiled })
     }
 }
 
@@ -42,9 +43,9 @@ pub struct Layer {
     pub opacity: f32,
     pub blend: Blend,
     /// Empty (0×0) for adjustment layers.
-    pub raster: Rc<Raster>,
+    pub raster: Arc<Raster>,
     /// Set for adjustment layers: changes everything below.
-    pub adjust: Option<Rc<Adjust>>,
+    pub adjust: Option<Arc<Adjust>>,
 }
 
 impl PartialEq for Layer {
@@ -55,9 +56,9 @@ impl PartialEq for Layer {
             && self.locked == other.locked
             && self.opacity == other.opacity
             && self.blend == other.blend
-            && Rc::ptr_eq(&self.raster, &other.raster)
+            && Arc::ptr_eq(&self.raster, &other.raster)
             && match (&self.adjust, &other.adjust) {
-                (Some(a), Some(b)) => Rc::ptr_eq(a, b),
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
                 (None, None) => true,
                 _ => false,
             }
@@ -65,7 +66,7 @@ impl PartialEq for Layer {
 }
 
 impl Layer {
-    pub fn view<'a>(&'a self, preview: Option<&'a (u64, Rc<Raster>)>) -> LayerView<'a> {
+    pub fn view<'a>(&'a self, preview: Option<&'a (u64, Arc<Raster>)>) -> LayerView<'a> {
         let raster = match preview {
             Some((id, r)) if *id == self.id => r,
             _ => &self.raster,
@@ -225,7 +226,7 @@ pub struct Doc {
     next_id: Signal<u64>,
     pub selection: Signal<Option<Rc<Mask>>>,
     /// A filter being previewed on a layer, before it's applied.
-    pub preview: Signal<Option<(u64, Rc<Raster>)>>,
+    pub preview: Signal<Option<(u64, Arc<Raster>)>>,
     /// Bumped on every change to the image; compared with `saved`.
     pub revision: Signal<u64>,
     /// Bumped when the image changes, but held back while a brush stroke is
@@ -235,6 +236,8 @@ pub struct Doc {
     /// A precomputed selection bounding box, updated when the selection changes.
     pub selection_bounds: Signal<Option<(u32, u32, u32, u32)>>,
     pub saved: Signal<u64>,
+    /// The latest finished save ([`Workspace::next_save`]).
+    pub last_save: Signal<u64>,
     /// True while a brush/eraser drag is being painted.
     stroking: Signal<bool>,
     pub zoom: Signal<f32>,
@@ -244,6 +247,29 @@ pub struct Doc {
     pub viewport: Signal<(f32, f32)>,
     pub cursor: Signal<Option<(f32, f32)>>,
     pub history: UndoHistory,
+}
+
+/// A document at one moment. It can be sent to another thread.
+pub struct Snapshot {
+    pub size: (u32, u32),
+    /// Bottom first.
+    pub layers: Vec<Layer>,
+    /// Index of the active layer.
+    pub active: usize,
+    pub revision: u64,
+}
+
+impl Snapshot {
+    /// All visible layers flattened (adjustments applied).
+    pub fn flattened(&self) -> Raster {
+        flatten_layers(&self.layers, self.size)
+    }
+}
+
+fn flatten_layers(layers: &[Layer], (w, h): (u32, u32)) -> Raster {
+    let views: Vec<_> = layers.iter().map(|l| l.view(None)).collect();
+    let flat = flatten(&views);
+    if flat.width() == w && flat.height() == h { flat } else { Raster::new(w, h) }
 }
 
 impl std::fmt::Debug for Doc {
@@ -290,6 +316,7 @@ impl Doc {
             settled: signal(0),
             selection_bounds: signal(None),
             saved: signal(0),
+            last_save: signal(0),
             stroking: signal(false),
             zoom: signal(1.),
             pan: signal((0., 0.)),
@@ -345,8 +372,22 @@ impl Doc {
         format!("{stem}.prism")
     }
 
-    pub fn mark_saved(&self) {
-        self.saved.set(self.revision.get_untracked());
+    /// The image as it is now, for saving in the background. Cheap: the
+    /// pixels are shared until someone paints.
+    pub fn snapshot(&self) -> Snapshot {
+        let layers = self.layers.get_untracked();
+        let active = self.active.get_untracked();
+        Snapshot {
+            size: self.dims(),
+            active: layers.iter().position(|l| l.id == active).unwrap_or(0),
+            layers,
+            revision: self.revision.get_untracked(),
+        }
+    }
+
+    /// The image is on disk as it was at `revision`.
+    pub fn mark_saved(&self, revision: u64) {
+        self.saved.set(revision);
     }
 
     // ---- layers ----------------------------------------------------------
@@ -397,7 +438,7 @@ impl Doc {
             locked: false,
             opacity: 1.,
             blend: Blend::Normal,
-            raster: Rc::new(raster.unwrap_or_else(|| Raster::new(w, h))),
+            raster: Arc::new(raster.unwrap_or_else(|| Raster::new(w, h))),
             adjust: None,
         })
     }
@@ -416,7 +457,7 @@ impl Doc {
             locked: false,
             opacity: 1.,
             blend: Blend::Normal,
-            raster: Rc::new(Raster::new(0, 0)),
+            raster: Arc::new(Raster::new(0, 0)),
             adjust: Some(Adjust::new(adjustment)),
         })
     }
@@ -485,7 +526,7 @@ impl Doc {
         let top = self.layers.with_untracked(|ls| ls[i].clone());
         self.layers.update(|ls| {
             if let Some(b) = ls.iter_mut().find(|l| l.id == below.id) {
-                let raster = Rc::make_mut(&mut b.raster);
+                let raster = Arc::make_mut(&mut b.raster);
                 match &top.adjust {
                     Some(a) => ripplet_prism::filters::apply(raster, &a.adjustment),
                     None => raster.merge_from(&top.raster, top.opacity, top.blend),
@@ -509,7 +550,7 @@ impl Doc {
                 locked: false,
                 opacity: 1.,
                 blend: Blend::Normal,
-                raster: Rc::new(flat),
+                raster: Arc::new(flat),
                 adjust: None,
             }]);
             self.active.set(id);
@@ -547,7 +588,7 @@ impl Doc {
         })
     }
 
-    fn raster_rc(&self, id: u64) -> Option<Rc<Raster>> {
+    fn raster_rc(&self, id: u64) -> Option<Arc<Raster>> {
         self.layers.with_untracked(|ls| ls.iter().find(|l| l.id == id).map(|l| l.raster.clone()))
     }
 
@@ -558,7 +599,7 @@ impl Doc {
         let mask = self.selection.get_untracked();
         let mut out = None;
         self.edit_layer(id, |l| {
-            let raster = Rc::make_mut(&mut l.raster);
+            let raster = Arc::make_mut(&mut l.raster);
             out = Some(ripplet_prism::selection::masked(raster, mask.as_deref(), f));
         });
         out.ok_or_else(|| format!("no layer {id}"))
@@ -569,7 +610,7 @@ impl Doc {
     ///
     /// While the stroke is open, [`settled`](Self::settled) does not advance,
     /// so panels doing whole-image work wait for [`end_stroke`](Self::end_stroke).
-    pub fn begin_stroke(&self, id: u64) -> Result<Rc<Raster>, String> {
+    pub fn begin_stroke(&self, id: u64) -> Result<Arc<Raster>, String> {
         self.paint_target(id)?;
         let before = self.raster_rc(id).ok_or_else(|| format!("no layer {id}"))?;
         untrack(|| self.stroking.set(true));
@@ -579,7 +620,7 @@ impl Doc {
     /// Paints one brush/eraser segment as part of an open stroke.
     ///
     /// Unlike [`paint`](Self::paint), no history transaction is recorded, so
-    /// the layer's raster stays uniquely owned and `Rc::make_mut` does not
+    /// the layer's raster stays uniquely owned and `Arc::make_mut` does not
     /// copy it between segments. With a selection active only the segment's
     /// dab bounding box is snapshotted and masked.
     pub fn paint_stroke_segment(
@@ -597,7 +638,7 @@ impl Doc {
         let mut done = false;
         self.edit_layer(id, |l| {
             done = true;
-            let raster = Rc::make_mut(&mut l.raster);
+            let raster = Arc::make_mut(&mut l.raster);
             match (mask.as_deref(), bounds) {
                 (Some(mask), Some((x0, y0, x1, y1))) => {
                     ripplet_prism::selection::masked_in_rect(raster, Some(mask), x0, y0, x1, y1, |r| {
@@ -613,9 +654,9 @@ impl Doc {
     /// Finishes a stroke started with [`begin_stroke`](Self::begin_stroke):
     /// records one undoable step ("Brush stroke"/"Erase") if any pixel
     /// actually changed, and lets deferred panels refresh.
-    pub fn end_stroke(&self, id: u64, label: impl Into<SharedString>, before: Rc<Raster>) {
+    pub fn end_stroke(&self, id: u64, label: impl Into<SharedString>, before: Arc<Raster>) {
         if let Some(after) = self.raster_rc(id) {
-            let changed = !Rc::ptr_eq(&before, &after) && raster_differs(&before, &after);
+            let changed = !Arc::ptr_eq(&before, &after) && raster_differs(&before, &after);
             if changed {
                 let undo_doc = *self;
                 let redo_doc = *self;
@@ -641,7 +682,7 @@ impl Doc {
         batch(|| {
             self.layers.update(|ls| {
                 for l in ls.iter_mut().filter(|l| !l.is_adjustment()) {
-                    l.raster = Rc::new(f(&l.raster));
+                    l.raster = Arc::new(f(&l.raster));
                 }
             });
             self.size.set(size);
@@ -696,12 +737,7 @@ impl Doc {
 
     /// All visible layers flattened (adjustments applied).
     pub fn flattened(&self) -> Raster {
-        let (w, h) = self.dims();
-        self.layers.with_untracked(|ls| {
-            let views: Vec<_> = ls.iter().map(|l| l.view(None)).collect();
-            let flat = flatten(&views);
-            if flat.width() == w && flat.height() == h { flat } else { Raster::new(w, h) }
-        })
+        self.layers.with_untracked(|ls| flatten_layers(ls, self.dims()))
     }
 
     // ---- view --------------------------------------------------------------
@@ -858,6 +894,10 @@ pub struct Workspace {
     pub tile_stats: Signal<(usize, usize)>,
     /// The status bar's message.
     pub message: Signal<String>,
+    /// Files being written in the background.
+    pub writing: Signal<usize>,
+    /// Counts saves, so a slow one can't undo a later one.
+    save_count: Signal<u64>,
     /// Files opened or saved lately, newest first. Remembered.
     pub recent: Signal<Vec<PathBuf>>,
 }
@@ -883,6 +923,8 @@ impl Workspace {
             backdrop: signal(Backdrop::Checker),
             tile_stats: signal((0, 0)),
             message: signal("Ready".into()),
+            writing: signal(0),
+            save_count: signal(0),
             recent: persisted("recent-files", Vec::new()),
         }
     }
@@ -891,6 +933,12 @@ impl Workspace {
     pub fn doc(&self) -> Option<Doc> {
         let id = self.current.get()?;
         self.docs.with(|d| d.iter().find(|d| d.id == id).copied())
+    }
+
+    /// The number of the next save, larger than every one before.
+    pub fn next_save(&self) -> u64 {
+        self.save_count.update(|n| *n += 1);
+        self.save_count.get_untracked()
     }
 
     /// The open document, for commands.
@@ -948,7 +996,7 @@ impl Workspace {
             locked: false,
             opacity: 1.,
             blend: Blend::Normal,
-            raster: Rc::new(if transparent {
+            raster: Arc::new(if transparent {
                 Raster::new(size.0, size.1)
             } else {
                 Raster::filled(size.0, size.1, [255; 4])
@@ -958,7 +1006,7 @@ impl Workspace {
         let layer = Layer {
             id: 2,
             name: "Layer 1".into(),
-            raster: Rc::new(Raster::new(size.0, size.1)),
+            raster: Arc::new(Raster::new(size.0, size.1)),
             ..bg.clone()
         };
         self.add(name.unwrap_or_else(|| format!("Untitled-{n}")), size, vec![bg, layer], None, true)

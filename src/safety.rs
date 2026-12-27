@@ -6,7 +6,7 @@ use ripplet::gpui::{AsyncApp, FontWeight};
 use ripplet::prelude::*;
 use ripplet::ui::{Variant, button};
 
-use crate::commands::{pictures_dir, save_to};
+use crate::commands::{pictures_dir, save_later, writing_done};
 use crate::doc::{Doc, Workspace};
 
 /// The question on screen.
@@ -42,6 +42,9 @@ impl Safety {
 
     /// Closes a document, asking first if it has unsaved changes.
     pub fn close(&self, id: u64) {
+        if self.after_writing(move |this| this.close(id)) {
+            return;
+        }
         match self.ws.find(id) {
             Ok(doc) if untrack(|| doc.dirty()) => self.ask(Question { doc, quitting: None }),
             _ => self.ws.close(id),
@@ -60,7 +63,26 @@ impl Safety {
         self.allow_quit_except(Vec::new())
     }
 
+    /// If files are being written, runs `f` once they are and returns true:
+    /// only then is it known what is saved, and quitting would stop them.
+    fn after_writing(&self, f: impl FnOnce(Safety) + 'static) -> bool {
+        let this = *self;
+        let busy = this.ws.writing.get_untracked() > 0;
+        if busy {
+            spawn_local(async move {
+                writing_done(this.ws).await;
+                f(this);
+            })
+            .detach();
+        }
+        busy
+    }
+
     fn allow_quit_except(&self, given_up: Vec<u64>) -> bool {
+        let except = given_up.clone();
+        if self.after_writing(move |this| this.quit_except(except)) {
+            return false;
+        }
         match self.unsaved(&given_up) {
             Some(doc) => {
                 self.ask(Question { doc, quitting: Some(given_up) });
@@ -96,9 +118,17 @@ impl Safety {
 
     fn save(&self, q: Question) {
         let this = *self;
-        let finish = move |path: PathBuf| match save_to(this.ws, q.doc, &path) {
-            Ok(_) => this.proceed(q.clone()),
-            Err(e) => _ = toast::error(e),
+        let finish = move |path: PathBuf| {
+            let (saved, q) = (save_later(this.ws, q.doc, &path), q.clone());
+            spawn_local(async move {
+                match saved.await {
+                    // Unless it was cancelled meanwhile.
+                    Ok(_) if this.open.get_untracked() => this.proceed(q),
+                    Ok(_) => {}
+                    Err(e) => _ = toast::error(e),
+                }
+            })
+            .detach();
         };
         let doc = self.question.with_untracked(|q| q.as_ref().map(|q| q.doc));
         let Some(doc) = doc else { return };

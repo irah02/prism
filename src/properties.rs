@@ -2,6 +2,7 @@
 //! settings with the image's histogram behind curves and levels.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use ripplet::gpui::{self, FontWeight, canvas, fill, point, size};
 use ripplet::prelude::*;
@@ -104,8 +105,8 @@ fn histogram_below(doc: Doc, id: u64) -> Memo<Rc<Histogram>> {
             ls[..i]
                 .iter()
                 .map(|l| {
-                    let adjust = l.adjust.as_ref().map_or(0, |a| Rc::as_ptr(a) as usize);
-                    (Rc::as_ptr(&l.raster) as usize, adjust, l.opacity.to_bits(), l.visible, l.blend)
+                    let adjust = l.adjust.as_ref().map_or(0, |a| Arc::as_ptr(a) as usize);
+                    (Arc::as_ptr(&l.raster) as usize, adjust, l.opacity.to_bits(), l.visible, l.blend)
                 })
                 .collect::<Vec<_>>()
         })

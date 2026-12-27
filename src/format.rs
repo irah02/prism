@@ -4,13 +4,13 @@
 //! JSON header (size, layers bottom first, active layer), then for each
 //! pixel layer in order a `u32` length and its PNG.
 
-use std::rc::Rc;
+use std::sync::Arc;
 
 use ripplet_prism::engine::{Blend, Raster};
 use ripplet_prism::filters::Adjustment;
 use serde::{Deserialize, Serialize};
 
-use crate::doc::{Adjust, Doc, Layer};
+use crate::doc::{Adjust, Layer, Snapshot};
 
 const MAGIC: &[u8] = b"PRISM\x01";
 
@@ -33,11 +33,10 @@ struct LayerHeader {
     adjustment: Option<Adjustment>,
 }
 
-/// Encodes a document.
-pub fn encode(doc: &Doc) -> Vec<u8> {
-    let (width, height) = doc.dims();
-    let layers = doc.layers.get_untracked();
-    let active = layers.iter().position(|l| l.id == doc.active.get_untracked()).unwrap_or(0);
+/// Encodes a document as it was at `shot`. Slow for a large one.
+pub fn encode(shot: &Snapshot) -> Vec<u8> {
+    let Snapshot { size: (width, height), layers, active, .. } = shot;
+    let (width, height, active) = (*width, *height, *active);
     let header = Header {
         width,
         height,
@@ -105,7 +104,7 @@ pub fn decode(bytes: &[u8]) -> Result<Decoded, String> {
             locked: h.locked,
             opacity: h.opacity.clamp(0., 1.),
             blend: h.blend,
-            raster: Rc::new(raster),
+            raster: Arc::new(raster),
             adjust: h.adjustment.map(Adjust::new),
         });
     }

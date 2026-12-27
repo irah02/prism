@@ -4128,7 +4128,7 @@ checksum = "e8cf8e6a8aa66ce33f63993ffc4ea4271eb5b0530a9002db8455ea6050c77bfa"
 
 [[package]]
 name = "prism"
-version = "0.1.1"
+version = "0.2.0"
 dependencies = [
  "gpui",
  "image",
@@ -4587,9 +4587,9 @@ dependencies = [
 
 [[package]]
 name = "ripplet"
-version = "2.0.0"
+version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fce48e2b607782686bdcbd67c097d1c3c7da39f1f528d59a895848be1eaa6c6a"
+checksum = "ce3a517f1cbbb4331006f9b0840c36d5f8ff367fac4966e3dd4788cbb1ef98b3"
 dependencies = [
  "futures",
  "gpui",
@@ -4604,9 +4604,9 @@ dependencies = [
 
 [[package]]
 name = "ripplet-macros"
-version = "2.0.0"
+version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "902c2c2de4f8147c816e527264f6359cf2c84367e59709988f78c54e48def361"
+checksum = "7a8d627ecad5beef79d8cd3cea404a1d51b8e23a08301ad033fe6c331fb57ce2"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4615,9 +4615,9 @@ dependencies = [
 
 [[package]]
 name = "ripplet-reactive"
-version = "2.0.0"
+version = "2.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6329706269fa69fca2e38852d8fcd17d85c437966cf9b8026fef563d5f2c0d70"
+checksum = "4532b787af145f882a537e7cf1ea3f5ace7557d4b26f831df6e3be58ff907cae"
 
 [[package]]
 name = "roxmltree"

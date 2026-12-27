@@ -17,9 +17,11 @@ A layered image editor in the style of pro suites, built with
 * Brush, eraser, fill, gradient, eyedropper, move and zoom tools.
 * Docked Properties, Adjustments, Colour, Swatches, Navigator, Histogram, Layers and History
   panels.
-* Copy, cut and paste, also to and from other apps. Drop image files on the window to open them.
+* Copy, cut and paste, also to and from other apps. Pasting an image larger than the canvas offers
+  to enlarge the canvas. Drop image files on the window to open them.
 * Open PNG, JPEG and WebP (photos the right way up); save layered `.prism` documents; export.
-* Closing or quitting asks before unsaved work is lost, and saving never leaves a half-written file.
+* Saving and exporting run in the background. Closing or quitting asks before unsaved work is lost,
+  and saving never leaves a half-written file.
 * Every action is a command, with a shortcut, a menu item and a palette entry (Ctrl+Shift+P).
   AI agents can edit images with it over MCP: `prism --mcp`.
 

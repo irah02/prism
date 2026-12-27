@@ -1,6 +1,7 @@
 //! Filters (with live preview) and the app's dialogs.
 
 use std::rc::Rc;
+use std::sync::Arc;
 
 use ripplet::prelude::*;
 use ripplet::ui::{Variant, button};
@@ -381,7 +382,7 @@ fn filter_dialog(doc: Doc, spec: &'static FilterSpec, dialog: Signal<Option<Dial
                         .await;
                         if generation.get() == g {
                             busy.set(false);
-                            doc.preview.set_always(Some((id, Rc::new(result))));
+                            doc.preview.set_always(Some((id, Arc::new(result))));
                         }
                     })
                     .detach();
