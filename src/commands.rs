@@ -14,6 +14,7 @@ use ripplet_prism::selection::{Combine, Mask};
 use crate::canvas::CanvasState;
 use crate::dialogs::{Dialog, FILTERS, apply_filter};
 use crate::doc::{Doc, Layer, Tool, Workspace, color_hex, from_color, parse_color, to_color};
+use crate::safety::Safety;
 
 fn point(v: &Value) -> Result<(f32, f32), String> {
     let p = v.as_array().filter(|a| a.len() == 2).ok_or("points are [x, y] pairs")?;
@@ -72,23 +73,66 @@ pub fn open_path(ws: Workspace, path: &Path) -> Result<Doc, String> {
         doc.active.set(active);
         doc
     } else {
-        let raster = Raster::from_image_bytes(&bytes)?;
-        let size = (raster.width(), raster.height());
-        let layer = Layer {
-            id: 1,
-            name: "Background".into(),
-            visible: true,
-            locked: false,
-            opacity: 1.,
-            blend: Blend::Normal,
-            raster: Rc::new(raster),
-            adjust: None,
-        };
         // Images are saved as .prism, never over the original.
-        ws.open(name, size, vec![layer], None)
+        open_image(ws, name, Raster::from_image_bytes(&bytes)?)
     };
-    ws.say(format!("Opened {}", path.display()));
+    ws.remember_file(path);
+    ws.say(format!("Opened {}", file_name(path)));
     Ok(doc)
+}
+
+/// Shows an image as a new document with one layer.
+pub fn open_image(ws: Workspace, name: String, raster: Raster) -> Doc {
+    let size = (raster.width(), raster.height());
+    let layer = Layer {
+        id: 1,
+        name: "Background".into(),
+        visible: true,
+        locked: false,
+        opacity: 1.,
+        blend: Blend::Normal,
+        raster: Rc::new(raster),
+        adjust: None,
+    };
+    ws.open(name, size, vec![layer], None)
+}
+
+/// Opens files dropped on the window or picked in a dialog.
+pub fn open_dropped(ws: Workspace, paths: &[PathBuf]) {
+    for path in paths {
+        if let Err(e) = open_path(ws, path) {
+            toast::error(e);
+        }
+    }
+}
+
+fn file_name(path: &Path) -> String {
+    path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+}
+
+/// Replaces `path` with `bytes` in one step: a crash or a full disk leaves
+/// the old file, never half of the new one.
+fn write_file(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    // Write through a link to the file it points at.
+    let target = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let mut part = target.clone().into_os_string();
+    part.push(format!(".{}.part", std::process::id()));
+    let part = PathBuf::from(part);
+    let write = || -> std::io::Result<()> {
+        let mut file = std::fs::File::create(&part)?;
+        file.write_all(bytes)?;
+        if let Ok(old) = std::fs::metadata(&target) {
+            file.set_permissions(old.permissions())?;
+        }
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&part, &target)
+    };
+    write().map_err(|e| {
+        std::fs::remove_file(&part).ok();
+        format!("couldn't save {}: {e}", path.display())
+    })
 }
 
 /// Saves `doc` as `.prism` at `path`.
@@ -98,14 +142,34 @@ pub fn save_to(ws: Workspace, doc: Doc, path: &Path) -> Result<PathBuf, String> 
     } else {
         path.with_extension("prism")
     };
-    std::fs::write(&path, crate::format::encode(&doc)).map_err(|e| format!("{}: {e}", path.display()))?;
+    write_file(&path, &crate::format::encode(&doc))?;
     batch(|| {
         doc.path.set(Some(path.clone()));
         doc.name.set(path.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
         doc.mark_saved();
     });
-    ws.say(format!("Saved {}", path.display()));
+    ws.remember_file(&path);
+    ws.say(format!("Saved {}", file_name(&path)));
     Ok(path)
+}
+
+fn encode(
+    pixels: &[u8],
+    w: u32,
+    h: u32,
+    color: image::ExtendedColorType,
+    format: image::ImageFormat,
+) -> Result<Vec<u8>, String> {
+    let mut out = std::io::Cursor::new(Vec::new());
+    match format {
+        // The default quality (75) shows on flat colours.
+        image::ImageFormat::Jpeg => {
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, 92).encode(pixels, w, h, color)
+        }
+        _ => image::write_buffer_with_format(&mut out, pixels, w, h, color, format),
+    }
+    .map_err(|e| e.to_string())?;
+    Ok(out.into_inner())
 }
 
 /// Exports the flattened image (PNG, JPEG or WebP by extension).
@@ -114,23 +178,28 @@ pub fn export_to(ws: Workspace, doc: Doc, path: &Path) -> Result<PathBuf, String
     let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png").to_lowercase();
     let bytes = match ext.as_str() {
         "png" => flat.to_png(),
-        "jpg" | "jpeg" | "webp" => {
-            let img = image::RgbaImage::from_raw(flat.width(), flat.height(), flat.data().to_vec())
-                .ok_or("bad image")?;
-            let mut out = std::io::Cursor::new(Vec::new());
-            let img = image::DynamicImage::ImageRgba8(img);
-            if ext == "webp" {
-                img.write_to(&mut out, image::ImageFormat::WebP)
-            } else {
-                image::DynamicImage::ImageRgb8(img.to_rgb8()).write_to(&mut out, image::ImageFormat::Jpeg)
-            }
-            .map_err(|e| e.to_string())?;
-            out.into_inner()
+        "webp" => encode(
+            flat.data(),
+            flat.width(),
+            flat.height(),
+            image::ExtendedColorType::Rgba8,
+            image::ImageFormat::WebP,
+        )?,
+        // JPEG has no transparency: what's see-through becomes white.
+        "jpg" | "jpeg" => {
+            let rgb = flat.to_rgb_over([255; 3]);
+            encode(
+                &rgb,
+                flat.width(),
+                flat.height(),
+                image::ExtendedColorType::Rgb8,
+                image::ImageFormat::Jpeg,
+            )?
         }
         other => return Err(format!("can't export .{other}: use png, jpg or webp")),
     };
-    std::fs::write(path, bytes).map_err(|e| format!("{}: {e}", path.display()))?;
-    ws.say(format!("Exported {}", path.display()));
+    write_file(path, &bytes)?;
+    ws.say(format!("Exported {}", file_name(path)));
     Ok(path.to_path_buf())
 }
 
@@ -146,7 +215,7 @@ fn stamp() -> u64 {
 
 type Action = Box<dyn Fn(Doc, &Args) -> Result<Value, String>>;
 
-pub fn register(ws: Workspace, canvas: CanvasState, dialog: Signal<Option<Dialog>>) {
+pub fn register(ws: Workspace, canvas: CanvasState, dialog: Signal<Option<Dialog>>, safety: Safety) {
     let blends = Blend::ALL.iter().map(|b| b.id()).collect::<Vec<_>>().join(", ");
     let has_doc = move || ws.doc().is_some();
     let has_selection = move || ws.doc().is_some_and(|d| d.selection.with(Option::is_some));
@@ -193,11 +262,7 @@ pub fn register(ws: Workspace, canvas: CanvasState, dialog: Signal<Option<Dialog
                 None => {
                     spawn_local(async move {
                         if let Some(paths) = open(OpenDialog::files().multiple().prompt("Open")).await {
-                            for p in paths {
-                                if let Err(e) = open_path(ws, &p) {
-                                    toast::error(e);
-                                }
-                            }
+                            open_dropped(ws, &paths);
                         }
                     })
                     .detach();
@@ -236,7 +301,7 @@ pub fn register(ws: Workspace, canvas: CanvasState, dialog: Signal<Option<Dialog
             .enabled_when(has_doc)
             .run_with(move |_| {
                 let doc = ws.require()?;
-                let name = format!("{}.prism", doc.name.get_untracked().trim_end_matches(".prism"));
+                let name = doc.file_name();
                 spawn_local(async move {
                     if let Some(path) = save(pictures_dir(), Some(&name)).await
                         && let Err(e) = save_to(ws, doc, &path)
@@ -298,17 +363,34 @@ pub fn register(ws: Workspace, canvas: CanvasState, dialog: Signal<Option<Dialog
         Command::new("document.close", "Close")
             .category("File")
             .keys("mod-w")
-            .description("Closes a document (default: the shown one). Unsaved changes are lost.")
+            .description("Closes a document (default: the shown one). Fails if it has unsaved changes, unless `discard` is true.")
             .param(Param::integer("document", "Document id").optional())
+            .param(Param::boolean("discard", "Throw unsaved changes away").optional())
             .enabled_when(has_doc)
             .run_with(move |args| {
-                let id = match args.opt::<u64>("document")? {
-                    Some(id) => ws.find(id)?.id,
-                    None => ws.require()?.id,
+                let doc = match args.opt::<u64>("document")? {
+                    Some(id) => ws.find(id)?,
+                    None => ws.require()?,
                 };
-                ws.close(id);
+                if args.opt("discard")?.unwrap_or(false) {
+                    ws.close(doc.id);
+                } else if from_person() {
+                    safety.close(doc.id);
+                } else if untrack(|| doc.dirty()) {
+                    let name = doc.name.get_untracked();
+                    return Err(format!("“{name}” has unsaved changes: save it, or pass discard: true"));
+                } else {
+                    ws.close(doc.id);
+                }
                 Ok(Value::Null)
             }),
+    );
+    command::register(
+        Command::new("app.quit", "Quit")
+            .category("File")
+            .keys("mod-q")
+            .no_automation()
+            .run(move || safety.quit()),
     );
     command::register(
         Command::new("document.list", "List documents")

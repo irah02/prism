@@ -215,6 +215,8 @@ pub struct Brush {
 #[derive(Clone, Copy)]
 pub struct Doc {
     pub id: u64,
+    /// Made blank, rather than from an image.
+    pub untitled: bool,
     pub name: Signal<String>,
     pub path: Signal<Option<PathBuf>>,
     pub size: Signal<(u32, u32)>,
@@ -244,6 +246,12 @@ pub struct Doc {
     pub history: UndoHistory,
 }
 
+impl std::fmt::Debug for Doc {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Doc({})", self.id)
+    }
+}
+
 impl PartialEq for Doc {
     fn eq(&self, other: &Self) -> bool {
         self.id == other.id
@@ -263,12 +271,13 @@ impl Doc {
         }
     }
 
-    fn create(id: u64, name: String, layers: Vec<Layer>, size: (u32, u32)) -> Doc {
+    fn create(id: u64, name: String, layers: Vec<Layer>, size: (u32, u32), untitled: bool) -> Doc {
         let history = UndoHistory::new().with_limit(80);
         let first_active = layers.last().map_or(0, |l| l.id);
         let next = layers.iter().map(|l| l.id).max().unwrap_or(0) + 1;
         let doc = Doc {
             id,
+            untitled,
             name: signal(name),
             path: signal(None),
             size: history.track(signal(size)),
@@ -322,6 +331,18 @@ impl Doc {
 
     pub fn dirty(&self) -> bool {
         self.revision.get() != self.saved.get()
+    }
+
+    /// Untouched since it was made, and not from a file.
+    pub fn is_pristine(&self) -> bool {
+        untrack(|| !self.dirty() && self.path.get().is_none() && self.untitled)
+    }
+
+    /// The name to suggest when saving.
+    pub fn file_name(&self) -> String {
+        let name = self.name.get_untracked().replace(['/', '\\'], "-");
+        let stem = name.strip_suffix(".prism").unwrap_or(&name);
+        format!("{stem}.prism")
     }
 
     pub fn mark_saved(&self) {
@@ -837,6 +858,8 @@ pub struct Workspace {
     pub tile_stats: Signal<(usize, usize)>,
     /// The status bar's message.
     pub message: Signal<String>,
+    /// Files opened or saved lately, newest first. Remembered.
+    pub recent: Signal<Vec<PathBuf>>,
 }
 
 impl Workspace {
@@ -860,6 +883,7 @@ impl Workspace {
             backdrop: signal(Backdrop::Checker),
             tile_stats: signal((0, 0)),
             message: signal("Ready".into()),
+            recent: persisted("recent-files", Vec::new()),
         }
     }
 
@@ -882,9 +906,29 @@ impl Workspace {
 
     /// Opens a document with these layers (bottom first) and shows it.
     pub fn open(&self, name: String, size: (u32, u32), layers: Vec<Layer>, path: Option<PathBuf>) -> Doc {
+        // The blank document Prism starts with makes way, if it's unused.
+        let blank = self.docs.with_untracked(|d| match d[..] {
+            [only] if only.is_pristine() => Some(only.id),
+            _ => None,
+        });
+        let doc = self.add(name, size, layers, path, false);
+        if let Some(blank) = blank {
+            self.close(blank);
+        }
+        doc
+    }
+
+    fn add(
+        &self,
+        name: String,
+        size: (u32, u32),
+        layers: Vec<Layer>,
+        path: Option<PathBuf>,
+        untitled: bool,
+    ) -> Doc {
         let id = self.next_doc.get_untracked();
         self.next_doc.set(id + 1);
-        let (root, doc) = Root::new(|| Doc::create(id, name, layers, size));
+        let (root, doc) = Root::new(|| Doc::create(id, name, layers, size, untitled));
         ROOTS.with(|r| r.borrow_mut().insert(id, root));
         doc.path.set(path);
         batch(|| {
@@ -917,7 +961,7 @@ impl Workspace {
             raster: Rc::new(Raster::new(size.0, size.1)),
             ..bg.clone()
         };
-        self.open(name.unwrap_or_else(|| format!("Untitled-{n}")), size, vec![bg, layer], None)
+        self.add(name.unwrap_or_else(|| format!("Untitled-{n}")), size, vec![bg, layer], None, true)
     }
 
     pub fn close(&self, id: u64) {
@@ -948,6 +992,15 @@ impl Workspace {
 
     pub fn gradient_stops(&self) -> Vec<(f32, Color)> {
         self.gradient.get_untracked().iter().map(|s| (s.position, to_color(s.color))).collect()
+    }
+
+    pub fn remember_file(&self, path: &std::path::Path) {
+        let path = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+        self.recent.update(|r| {
+            r.retain(|p| *p != path);
+            r.insert(0, path);
+            r.truncate(8);
+        });
     }
 
     pub fn say(&self, message: impl Into<String>) {

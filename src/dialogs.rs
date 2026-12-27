@@ -137,7 +137,7 @@ pub enum Dialog {
 pub fn apply_filter(doc: Doc, spec: &FilterSpec, values: &[f32]) -> Result<(), String> {
     let id = doc.active.get_untracked();
     let result = doc.history.transact(spec.label, || doc.paint(id, |r| (spec.run)(r, values)));
-    doc.preview.set(None);
+    doc.preview.set_always(None);
     result
 }
 
@@ -187,7 +187,7 @@ fn signal_from(dialog: Signal<Option<Dialog>>) -> Signal<bool> {
                         // Closed by Escape or the backdrop: drop any preview.
                         untrack(|| {
                             for d in dialog_docs() {
-                                d.preview.set(None);
+                                d.preview.set_always(None);
                             }
                             dialog.set(None);
                         });
@@ -361,7 +361,7 @@ fn filter_dialog(doc: Doc, spec: &'static FilterSpec, dialog: Signal<Option<Dial
                     let g = generation.get() + 1;
                     generation.set(g);
                     if !on {
-                        doc.preview.set(None);
+                        doc.preview.set_always(None);
                         return;
                     }
                     let Ok(layer) = doc.find(id) else { return };
@@ -381,14 +381,14 @@ fn filter_dialog(doc: Doc, spec: &'static FilterSpec, dialog: Signal<Option<Dial
                         .await;
                         if generation.get() == g {
                             busy.set(false);
-                            doc.preview.set(Some((id, Rc::new(result))));
+                            doc.preview.set_always(Some((id, Rc::new(result))));
                         }
                     })
                     .detach();
                 });
             });
         }
-        on_cleanup(move || doc.preview.set(None));
+        on_cleanup(move || doc.preview.set_always(None));
         move |_, _| {
             let vals = values.clone();
             let apply = move || {
@@ -433,7 +433,7 @@ fn filter_dialog(doc: Doc, spec: &'static FilterSpec, dialog: Signal<Option<Dial
                 )
                 .child(footer(
                     move || {
-                        doc.preview.set(None);
+                        doc.preview.set_always(None);
                         dialog.set(None);
                     },
                     "Apply",

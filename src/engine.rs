@@ -707,9 +707,48 @@ impl Raster {
         out
     }
 
-    /// Decodes PNG, JPEG or WebP bytes into an RGBA raster.
+    /// A transparent `width` × `height` raster with `image` at (`x`, `y`).
+    /// What falls outside is cut off.
+    pub fn placed(image: &Raster, width: u32, height: u32, x: i64, y: i64) -> Raster {
+        let mut data = vec![0u8; width as usize * height as usize * 4];
+        let (x0, x1) = (x.max(0), (x + image.width as i64).min(width as i64));
+        let (y0, y1) = (y.max(0), (y + image.height as i64).min(height as i64));
+        if x0 < x1 {
+            let row = (x1 - x0) as usize * 4;
+            for ty in y0..y1 {
+                let to = (ty as usize * width as usize + x0 as usize) * 4;
+                let from = ((ty - y) as usize * image.width as usize + (x0 - x) as usize) * 4;
+                data[to..to + row].copy_from_slice(&image.data[from..from + row]);
+            }
+        }
+        Raster::from_data(width, height, data)
+    }
+
+    /// The raster over a solid colour, without transparency: `[r, g, b]` rows.
+    pub fn to_rgb_over(&self, background: [u8; 3]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(self.data.len() / 4 * 3);
+        for c in self.data.as_chunks::<4>().0 {
+            let a = c[3] as u32;
+            for (v, b) in c[..3].iter().zip(background) {
+                out.push(((*v as u32 * a + b as u32 * (255 - a) + 127) / 255) as u8);
+            }
+        }
+        out
+    }
+
+    /// Decodes PNG, JPEG or WebP bytes into an RGBA raster, the right way up:
+    /// cameras store photos sideways with a note on how to turn them.
     pub fn from_image_bytes(bytes: &[u8]) -> Result<Raster, String> {
-        let img = image::load_from_memory(bytes).map_err(|e| e.to_string())?;
+        use image::ImageDecoder;
+        let read = || -> image::ImageResult<image::DynamicImage> {
+            let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format()?;
+            let mut decoder = reader.into_decoder()?;
+            let turn = decoder.orientation().unwrap_or(image::metadata::Orientation::NoTransforms);
+            let mut img = image::DynamicImage::from_decoder(decoder)?;
+            img.apply_orientation(turn);
+            Ok(img)
+        };
+        let img = read().map_err(|e| e.to_string())?;
         let rgba = img.to_rgba8();
         let (width, height) = rgba.dimensions();
         Ok(Raster::from_data(width, height, rgba.into_raw()))

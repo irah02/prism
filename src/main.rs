@@ -16,20 +16,23 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod canvas;
+mod clipboard;
 mod commands;
 mod dialogs;
 mod doc;
 mod format;
 mod panels;
 mod properties;
+mod safety;
 
 use canvas::{CanvasState, canvas_view, finish_thumbnails};
 use dialogs::Dialog;
 use doc::{Tool, Workspace};
-use ripplet::gpui::FontWeight;
+use ripplet::gpui::{ExternalPaths, FontWeight};
 use ripplet::prelude::*;
 use ripplet::ui::{Theme, Variant, button, icon_button};
 use ripplet_prism::selection::Combine;
+use safety::Safety;
 
 fn main() {
     let files = image_args(std::env::args().skip(1));
@@ -83,15 +86,18 @@ struct Panels {
 }
 
 fn app(ws: Workspace) -> Component {
-    component_with(move |_, cx| {
+    component_with(move |window, cx| {
         let canvas = CanvasState::new();
+        let safety = Safety::new(ws, cx.to_async());
+        window.on_window_should_close(cx, move |_, _| safety.allow_quit());
         let dialog = signal(None::<Dialog>);
         dialogs::remember(ws);
-        commands::register(ws, canvas, dialog);
-        app_menus(cx, menus);
-        let right = signal(376f32);
-        let top_h = signal(300f32);
-        let bottom_h = signal(280f32);
+        commands::register(ws, canvas, dialog, safety);
+        clipboard::register(ws, cx.to_async());
+        app_menus(cx, move || menus(ws));
+        let right = persisted("panels-width", 376f32);
+        let top_h = persisted("panels-top", 300f32);
+        let bottom_h = persisted("panels-bottom", 280f32);
         let panels = Panels { top: signal("properties"), middle: signal("color"), bottom: signal("layers") };
         // Show the Properties panel when an adjustment layer is picked.
         effect(move || {
@@ -103,12 +109,13 @@ fn app(ws: Workspace) -> Component {
         });
         move |_, _| {
             let t = use_theme();
-            let center = div().size_full().flex().flex_col().min_w_0().child(document_tabs(ws)).child(
-                div().flex_1().min_h_0().child(match ws.doc() {
-                    Some(doc) => canvas_view(ws, doc, canvas).into_any_element(),
-                    None => welcome().into_any_element(),
-                }),
-            );
+            let center =
+                div().size_full().flex().flex_col().min_w_0().child(document_tabs(ws, safety)).child(
+                    div().flex_1().min_h_0().child(match ws.doc() {
+                        Some(doc) => canvas_view(ws, doc, canvas).into_any_element(),
+                        None => welcome(ws).into_any_element(),
+                    }),
+                );
             let side = split(
                 "side-top",
                 top_h,
@@ -130,6 +137,7 @@ fn app(ws: Workspace) -> Component {
                 .bg(t.background)
                 .text_color(t.text)
                 .text_size(t.scaled(14.))
+                .on_drop(move |paths: &ExternalPaths, _, _| commands::open_dropped(ws, paths.paths()))
                 .child(title_bar(ws))
                 .child(options_bar(ws, canvas))
                 .child(
@@ -156,19 +164,27 @@ fn app(ws: Workspace) -> Component {
                 )
                 .child(status_bar(ws))
                 .child(dialogs::dialogs(ws, dialog))
+                .child(safety.dialog())
                 .child(command_palette())
                 .child(finish_thumbnails())
         }
     })
 }
 
-fn menus() -> Vec<AppMenu> {
+fn menus(ws: Workspace) -> Vec<AppMenu> {
     let items = |ids: &[&str]| -> Vec<MenuItem> {
         ids.iter().map(|id| if *id == "-" { MenuItem::separator() } else { command::menu_item(id) }).collect()
     };
-    let mut file = items(&[
-        "document.new",
-        "document.open",
+    let mut file = items(&["document.new", "document.from-clipboard", "document.open"]);
+    let recent = ws.recent.get();
+    if !recent.is_empty() {
+        file.push(MenuItem::separator());
+        file.extend(recent.into_iter().map(|path| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            MenuItem::new(name, move || commands::open_dropped(ws, std::slice::from_ref(&path)))
+        }));
+    }
+    file.extend(items(&[
         "-",
         "document.save",
         "document.save-as",
@@ -177,8 +193,8 @@ fn menus() -> Vec<AppMenu> {
         "-",
         "document.close",
         "-",
-    ]);
-    file.push(MenuItem::with_app("Quit", |_, cx| cx.quit()).hint(command::format_keys("mod-q")));
+        "app.quit",
+    ]));
     let mut filter = Vec::new();
     for (i, g) in ["Blur", "Sharpen", "Noise", "Stylize"].iter().enumerate() {
         if i > 0 {
@@ -199,8 +215,13 @@ fn menus() -> Vec<AppMenu> {
                 "edit.undo",
                 "edit.redo",
                 "-",
-                "edit.fill",
+                "edit.cut",
+                "edit.copy",
+                "edit.copy-merged",
+                "edit.paste",
                 "edit.clear",
+                "-",
+                "edit.fill",
                 "-",
                 "color.swap",
                 "color.reset",
@@ -255,19 +276,18 @@ fn menus() -> Vec<AppMenu> {
 fn title_bar(ws: Workspace) -> impl IntoElement {
     let t = use_theme();
     let title = ws.doc().map(|d| (d.name.get(), d.dirty()));
-    // The title is centred on the whole bar, drawn over the menu bar's
-    // background (it takes no clicks).
-    let centered =
-        div().absolute().inset_0().flex().items_center().justify_center().text_color(t.muted).children(
-            title.map(|(name, dirty)| {
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .child(name)
-                    .when(dirty, |d| d.child(div().size(px(6.)).rounded_full().bg(t.muted)))
-            }),
-        );
+    // Centred between the menus and the search box, so it never covers them.
+    let centered = div().flex_1().min_w_0().flex().justify_center().text_color(t.muted).children(title.map(
+        |(name, dirty)| {
+            div()
+                .flex()
+                .min_w_0()
+                .items_center()
+                .gap_2()
+                .child(div().min_w_0().truncate().child(name))
+                .when(dirty, |d| d.child(div().flex_none().size(px(6.)).rounded_full().bg(t.muted)))
+        },
+    ));
     div()
         .relative()
         .h(px(34.))
@@ -288,11 +308,12 @@ fn title_bar(ws: Workspace) -> impl IntoElement {
                 .child(div().text_color(t.accent).child(icon(Icon::Sparkles)))
                 .child(div().font_weight(FontWeight::SEMIBOLD).child("Prism")),
         )
-        .child(menu_bar())
-        .child(div().flex_1())
+        .child(div().flex_none().child(menu_bar()))
+        .child(centered)
         .child(
             div()
                 .id("search")
+                .flex_none()
                 .flex()
                 .items_center()
                 .gap_2()
@@ -311,7 +332,6 @@ fn title_bar(ws: Workspace) -> impl IntoElement {
                 .child(div().flex_1().child("Search commands"))
                 .child(command::format_keys("mod-shift-p")),
         )
-        .child(centered)
 }
 
 /// The options of the current tool, above the canvas.
@@ -509,7 +529,7 @@ fn rail(panels: Panels) -> impl IntoElement {
         }))
 }
 
-fn document_tabs(ws: Workspace) -> impl IntoElement {
+fn document_tabs(ws: Workspace, safety: Safety) -> impl IntoElement {
     let t = use_theme();
     let tabs: Vec<(Option<u64>, String)> = ws
         .docs
@@ -526,7 +546,7 @@ fn document_tabs(ws: Workspace) -> impl IntoElement {
             .document()
             .on_close(move |id: Option<u64>| {
                 if let Some(id) = id {
-                    ws.close(id);
+                    safety.close(id);
                 }
             })
             .trailing(
@@ -536,7 +556,7 @@ fn document_tabs(ws: Workspace) -> impl IntoElement {
     )
 }
 
-fn welcome() -> impl IntoElement {
+fn welcome(ws: Workspace) -> impl IntoElement {
     let t = use_theme();
     let action = |id: &'static str, ic: Icon, label: &'static str, cmd: &'static str, keys: &'static str| {
         div()
@@ -567,6 +587,21 @@ fn welcome() -> impl IntoElement {
         .child(div().text_lg().font_weight(FontWeight::MEDIUM).pb_2().child("No document open"))
         .child(action("welcome-new", Icon::Plus, "New document", "document.new", "mod-n"))
         .child(action("welcome-open", Icon::FolderOpen, "Open image…", "document.open", "mod-o"))
+        .children(ws.recent.get().into_iter().enumerate().map(|(i, path)| {
+            let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            div()
+                .id(("recent", i))
+                .w(px(260.))
+                .px_3()
+                .py_1()
+                .rounded_md()
+                .cursor_pointer()
+                .truncate()
+                .text_color(t.muted)
+                .hover(move |s| s.bg(t.surface).text_color(t.text))
+                .on_click(move |_, _, _| commands::open_dropped(ws, std::slice::from_ref(&path)))
+                .child(name)
+        }))
 }
 
 fn panel_top(ws: Workspace, panels: Panels) -> impl IntoElement {
@@ -928,6 +963,230 @@ mod tests {
         .unwrap();
         assert_eq!(reply["result"]["isError"], true);
         assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("unknown blend mode"));
+    }
+
+    #[gpui::test]
+    fn the_image_stays_fitted_as_the_window_changes_size(cx: &mut gpui::TestAppContext) {
+        let (_ws, doc, cx) = setup(cx, 1600, 1000);
+        for width in [1480., 1000., 1300.] {
+            cx.simulate_resize(gpui::size(px(width), px(800.)));
+            settle(cx);
+            let (vw, vh) = doc.viewport.get_untracked();
+            let fitted = ((vw - 48.) / 1600.).min((vh - 48.) / 1000.);
+            assert!((doc.zoom.get_untracked() - fitted).abs() < 1e-4, "window {width}: {vw} × {vh}");
+        }
+        // Zooming by hand ends that.
+        command::trigger("view.actual", Args::new());
+        cx.simulate_resize(gpui::size(px(1100.), px(800.)));
+        settle(cx);
+        assert_eq!(doc.zoom.get_untracked(), 1.);
+    }
+
+    /// A folder of its own for one test, removed afterwards.
+    struct Folder(std::path::PathBuf);
+    impl Folder {
+        fn new(name: &str) -> Folder {
+            let dir = std::env::temp_dir().join(format!("prism-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            Folder(dir)
+        }
+    }
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            std::fs::remove_dir_all(&self.0).ok();
+        }
+    }
+
+    fn scribble() {
+        command::run("draw.rect", Args::new().with("x", 10).with("y", 10).with("w", 20).with("h", 20))
+            .unwrap();
+    }
+
+    #[gpui::test]
+    fn closing_unsaved_work_asks_first(cx: &mut gpui::TestAppContext) {
+        let folder = Folder::new("close");
+        let (ws, doc, cx) = setup(cx, 100, 80);
+        let other = ws.new_document(None, (50, 50), false);
+        scribble();
+        settle(cx);
+        // Escape and Cancel keep it; nothing is lost.
+        for leave in ["escape", "unsaved-cancel"] {
+            press(cx, "ctrl-w");
+            assert!(ripplet::testing::exists(cx, "unsaved-save"), "it asks");
+            if leave == "escape" {
+                press(cx, leave)
+            } else {
+                click(cx, "unsaved-cancel")
+            }
+            assert!(!ripplet::testing::exists(cx, "unsaved-save"));
+            assert_eq!(ws.docs.get_untracked().len(), 2);
+        }
+        // Save asks where, saves, and closes.
+        press(cx, "ctrl-w");
+        click(cx, "unsaved-save");
+        let path = folder.0.join("drawing.prism");
+        let to = path.clone();
+        cx.simulate_new_path_selection(move |_| Some(to));
+        settle(cx);
+        assert_eq!(ws.docs.get_untracked(), [doc], "saved and closed");
+        assert!(ws.find(other.id).is_err());
+        // An unchanged document closes at once; Don't save drops changes.
+        let back = commands::open_path(ws, &path).unwrap();
+        settle(cx);
+        press(cx, "ctrl-w");
+        assert!(ws.find(back.id).is_err());
+        let last = commands::open_path(ws, &path).unwrap();
+        scribble();
+        settle(cx);
+        press(cx, "ctrl-w");
+        click(cx, "unsaved-discard");
+        assert!(ws.find(last.id).is_err());
+        // Agents can't lose work by accident either.
+        let doc = ws.new_document(None, (50, 50), false);
+        scribble();
+        let close = |args: command::Value| {
+            handle_mcp(&command::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": { "name": "document_close", "arguments": args } }))
+            .unwrap()["result"]["isError"]
+                .clone()
+        };
+        assert_eq!(close(command::json!({})), true);
+        assert!(ws.find(doc.id).is_ok());
+        assert_eq!(close(command::json!({ "discard": true })), false);
+        assert!(ws.find(doc.id).is_err());
+    }
+
+    #[gpui::test]
+    fn quitting_asks_about_every_unsaved_document(cx: &mut gpui::TestAppContext) {
+        let folder = Folder::new("quit");
+        let (ws, first, cx) = setup(cx, 100, 80);
+        scribble();
+        let clean = ws.new_document(None, (50, 50), false);
+        let second = ws.new_document(None, (50, 50), false);
+        scribble();
+        commands::save_to(ws, second, &folder.0.join("second.prism")).unwrap();
+        scribble();
+        settle(cx);
+        assert!(!cx.simulate_close(), "the window stays open");
+        settle(cx);
+        assert_eq!(ws.current.get_untracked(), Some(first.id), "it shows what it asks about");
+        click(cx, "unsaved-discard");
+        settle(cx);
+        assert_eq!(ws.current.get_untracked(), Some(second.id), "then asks about the next");
+        assert!(ripplet::testing::exists(cx, "unsaved-save"));
+        // Nothing is closed until the end: cancelling now keeps all three.
+        click(cx, "unsaved-cancel");
+        assert_eq!(ws.docs.get_untracked(), [first, clean, second]);
+        press(cx, "ctrl-q");
+        click(cx, "unsaved-discard");
+        click(cx, "unsaved-save");
+        settle(cx);
+        assert!(untrack(|| !second.dirty()), "saved to its own file, without asking where");
+        assert!(!ripplet::testing::exists(cx, "unsaved-save"), "no more questions");
+    }
+
+    #[gpui::test]
+    fn copy_cut_and_paste(cx: &mut gpui::TestAppContext) {
+        let (ws, doc, cx) = setup(cx, 100, 80);
+        press(cx, "ctrl-c");
+        assert!(cx.read_from_clipboard().is_none(), "an empty layer copies nothing");
+        let red = Args::new().with("x", 0).with("y", 0).with("w", 60).with("h", 60).with("color", "#ff0000");
+        command::run("draw.rect", red).unwrap();
+        command::run("select.rect", Args::new().with("x", 50).with("y", 20).with("w", 30).with("h", 10))
+            .unwrap();
+        settle(cx);
+        press(cx, "ctrl-c");
+        press(cx, "ctrl-v");
+        settle(cx);
+        // Pasting lands where it was copied from, on a layer of its own.
+        let pasted = doc.active_layer().unwrap();
+        assert_eq!((pasted.id, painted(doc, pasted.id)), (3, 10 * 10));
+        assert_eq!(pasted.raster.pixel(50, 20), [255, 0, 0, 255]);
+        assert_eq!(pasted.raster.pixel(49, 20)[3], 0);
+        press(cx, "ctrl-z");
+        assert_eq!(doc.layers.get_untracked().len(), 2, "one undo step");
+
+        // Cut takes it out of the layer; merged copies what you see.
+        press(cx, "ctrl-x");
+        settle(cx);
+        assert_eq!(painted(doc, 2), 60 * 60 - 10 * 10);
+        press(cx, "ctrl-shift-c");
+        settle(cx);
+        command::run("document.from-clipboard", Args::new()).unwrap();
+        settle(cx);
+        let new = ws.require().unwrap();
+        assert_eq!(new.dims(), (30, 10));
+        assert_eq!(new.find(1).unwrap().raster.pixel(0, 0), [255; 4], "the white background, too");
+
+        // An image from another app is centred, and cut to the canvas.
+        let image = ripplet_prism::engine::Raster::filled(40, 4, [0, 0, 255, 255]).to_png();
+        let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, image);
+        cx.write_to_clipboard(gpui::ClipboardItem::new_image(&image));
+        press(cx, "ctrl-v");
+        settle(cx);
+        let layer = new.active_layer().unwrap();
+        assert_eq!(painted(new, layer.id), 30 * 4);
+        assert_eq!((layer.raster.pixel(0, 3)[3], layer.raster.pixel(0, 2)[3]), (255, 0));
+        // Text isn't an image: it says so instead of doing nothing.
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string("words".into()));
+        press(cx, "ctrl-v");
+        settle(cx);
+        assert_eq!(new.layers.get_untracked().len(), 2);
+    }
+
+    #[gpui::test]
+    fn files_open_replace_the_blank_document_and_are_remembered(cx: &mut gpui::TestAppContext) {
+        let folder = Folder::new("files");
+        let (ws, blank, cx) = setup(cx, 100, 80);
+        let png = folder.0.join("a.png");
+        std::fs::write(&png, ripplet_prism::engine::Raster::filled(8, 6, [1, 2, 3, 255]).to_png()).unwrap();
+        commands::open_dropped(ws, &[png.clone(), folder.0.join("missing.png")]);
+        settle(cx);
+        let doc = ws.require().unwrap();
+        assert_eq!((doc.dims(), ws.docs.get_untracked().len()), ((8, 6), 1), "the unused blank made way");
+        assert!(ws.find(blank.id).is_err());
+        assert_eq!(ws.recent.get_untracked(), std::slice::from_ref(&png), "only what opened");
+        // Saving replaces the file whole and leaves nothing else behind.
+        let saved = commands::save_to(ws, doc, &folder.0.join("a.v2.prism")).unwrap();
+        command::run("image.invert", Args::new()).unwrap();
+        commands::save_to(ws, doc, &saved).unwrap();
+        assert_eq!(ws.recent.get_untracked(), [saved.clone(), png]);
+        let again = commands::open_path(ws, &saved).unwrap();
+        assert_eq!(again.flattened().pixel(0, 0), [254, 253, 252, 255]);
+        assert_eq!(std::fs::read_dir(&folder.0).unwrap().count(), 2, "no leftovers");
+        // A failed save keeps the document unsaved.
+        command::run("image.invert", Args::new()).unwrap();
+        assert!(commands::save_to(ws, again, &folder.0.join("no/such/folder.prism")).is_err());
+        assert!(untrack(|| again.dirty()));
+    }
+
+    #[gpui::test]
+    fn jpeg_export_puts_transparency_on_white(cx: &mut gpui::TestAppContext) {
+        let folder = Folder::new("jpeg");
+        let ws = Workspace::new();
+        let doc = ws.new_document(None, (32, 32), true);
+        mount_app(cx, move || app(ws));
+        for name in ["out.jpg", "out.webp", "out.png"] {
+            let path = commands::export_to(ws, doc, &folder.0.join(name)).unwrap();
+            let back =
+                ripplet_prism::engine::Raster::from_image_bytes(&std::fs::read(path).unwrap()).unwrap();
+            let expected = if name == "out.jpg" { [255; 4] } else { [0; 4] };
+            assert_eq!(back.pixel(16, 16), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn photos_open_the_right_way_up() {
+        // A 2×1 JPEG whose EXIF says "turn a quarter clockwise".
+        let mut jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut jpeg)
+            .encode(&[255; 16 * 8 * 3], 16, 8, image::ExtendedColorType::Rgb8)
+            .unwrap();
+        let exif: &[u8] =
+            b"\xff\xe1\x00\x22Exif\0\0II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0\x06\0\0\0\0\0\0\0";
+        jpeg.splice(2..2, exif.iter().copied());
+        let raster = ripplet_prism::engine::Raster::from_image_bytes(&jpeg).unwrap();
+        assert_eq!((raster.width(), raster.height()), (8, 16));
     }
 
     /// Measures the per-segment cost of a 300-segment brush stroke on a

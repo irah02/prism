@@ -256,7 +256,8 @@ pub fn zoom_percent(doc: Doc) -> Signal<f32> {
         effect(move || {
             let target = s.get().clamp(1., 3200.) / 100.;
             untrack(|| {
-                if (doc.zoom.get() - target).abs() > 0.004 {
+                // More than rounding to a whole percent explains: typed in.
+                if (doc.zoom.get() - target).abs() > 0.0051 {
                     doc.zoom_center(target / doc.zoom.get());
                 }
             });
