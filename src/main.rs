@@ -77,12 +77,17 @@ fn image_args(args: impl Iterator<Item = String>) -> Vec<String> {
     files
 }
 
-/// Which tab each panel group shows.
-#[derive(Clone, Copy)]
-struct Panels {
-    top: Signal<&'static str>,
-    middle: Signal<&'static str>,
-    bottom: Signal<&'static str>,
+/// The panels as they start out; people drag them elsewhere by their tabs.
+fn default_panels() -> DockLayout {
+    DockLayout::rows(
+        0.33,
+        DockLayout::tabs(["properties", "adjustments"]),
+        DockLayout::rows(
+            0.52,
+            DockLayout::tabs(["color", "swatches", "navigator", "histogram"]),
+            DockLayout::tabs(["layers", "history"]),
+        ),
+    )
 }
 
 fn app(ws: Workspace) -> Component {
@@ -96,15 +101,20 @@ fn app(ws: Workspace) -> Component {
         let large_paste = clipboard::register(ws, cx.to_async());
         app_menus(cx, move || menus(ws));
         let right = persisted("panels-width", 376f32);
-        let top_h = persisted("panels-top", 300f32);
-        let bottom_h = persisted("panels-bottom", 280f32);
-        let panels = Panels { top: signal("properties"), middle: signal("color"), bottom: signal("layers") };
+        let layout = persisted("panels", default_panels());
+        let panels = Dock::new(layout);
+        command::register(
+            Command::new("view.reset-panels", "Reset Panels")
+                .category("View")
+                .description("Put every panel back where it started")
+                .run(move || layout.set(default_panels())),
+        );
         // Show the Properties panel when an adjustment layer is picked.
         effect(move || {
             if let Some(doc) = ws.doc()
                 && doc.active_layer().is_some_and(|l| l.is_adjustment())
             {
-                untrack(|| panels.top.set("properties"));
+                untrack(|| panels.show("properties"));
             }
         });
         move |_, _| {
@@ -116,20 +126,7 @@ fn app(ws: Workspace) -> Component {
                         None => welcome(ws).into_any_element(),
                     }),
                 );
-            let side = split(
-                "side-top",
-                top_h,
-                panel_top(ws, panels),
-                split("side-bottom", bottom_h, panel_middle(ws, panels), panel_bottom(ws, panels))
-                    .vertical()
-                    .size_second()
-                    .min(140.)
-                    .reset_to(280.),
-            )
-            .vertical()
-            .min(120.)
-            .max(560.)
-            .reset_to(300.);
+            let side = dock("panels", panels, |name| panel(ws, name));
             div()
                 .size_full()
                 .flex()
@@ -265,7 +262,15 @@ fn menus(ws: Workspace) -> Vec<AppMenu> {
         AppMenu::new("Filter", filter),
         AppMenu::new(
             "View",
-            items(&["view.zoom-in", "view.zoom-out", "view.fit", "view.actual", "-", "view.transparency"]),
+            items(&[
+                "view.zoom-in",
+                "view.zoom-out",
+                "view.fit",
+                "view.actual",
+                "-",
+                "view.transparency",
+                "view.reset-panels",
+            ]),
         ),
     ]
 }
@@ -499,17 +504,18 @@ fn toolbar(ws: Workspace) -> impl IntoElement {
 }
 
 /// A strip of panel icons beside the docks: click one to show that panel.
-fn rail(panels: Panels) -> impl IntoElement {
+fn rail(panels: Dock) -> impl IntoElement {
     let t = use_theme();
+    let layout = panels.layout().get();
     let entries = [
-        (panels.top, "properties", Icon::SlidersHorizontal, "Properties"),
-        (panels.top, "adjustments", Icon::Contrast, "Adjustments"),
-        (panels.middle, "color", Icon::Palette, "Color"),
-        (panels.middle, "swatches", Icon::SwatchBook, "Swatches"),
-        (panels.middle, "navigator", Icon::Compass, "Navigator"),
-        (panels.middle, "histogram", Icon::ChartColumn, "Histogram"),
-        (panels.bottom, "layers", Icon::Layers, "Layers"),
-        (panels.bottom, "history", Icon::History, "History"),
+        ("properties", Icon::SlidersHorizontal, "Properties"),
+        ("adjustments", Icon::Contrast, "Adjustments"),
+        ("color", Icon::Palette, "Color"),
+        ("swatches", Icon::SwatchBook, "Swatches"),
+        ("navigator", Icon::Compass, "Navigator"),
+        ("histogram", Icon::ChartColumn, "Histogram"),
+        ("layers", Icon::Layers, "Layers"),
+        ("history", Icon::History, "History"),
     ];
     div()
         .w(px(36.))
@@ -522,10 +528,10 @@ fn rail(panels: Panels) -> impl IntoElement {
         .bg(t.surface)
         .border_r_1()
         .border_color(t.border)
-        .children(entries.into_iter().enumerate().map(move |(i, (group, tab, ic, label))| {
+        .children(entries.into_iter().enumerate().map(move |(i, (tab, ic, label))| {
             div().when(i == 2 || i == 6, |d| d.mt_1().pt_2().border_t_1().border_color(t.border)).child(
-                icon_button(SharedString::from(format!("rail-{tab}")), ic, label, group.get() == tab)
-                    .on_click(move |_, _, _| group.set(tab)),
+                icon_button(SharedString::from(format!("rail-{tab}")), ic, label, layout.is_front(tab))
+                    .on_click(move |_, _, _| panels.show(tab)),
             )
         }))
 }
@@ -539,7 +545,7 @@ fn document_tabs(ws: Workspace, safety: Safety) -> impl IntoElement {
         .map(|d| {
             let layer = d.active_layer().map(|l| l.name).unwrap_or_default();
             let dirty = if d.dirty() { "*" } else { "" };
-            (Some(d.id), format!("{} @ {:.0}% ({layer}, RGB/8){dirty}", d.name.get(), d.zoom.get() * 100.))
+            (Some(d.id), format!("{} @ {:.0}% ({layer}, RGB/8){dirty}", d.name.get(), d.view.zoom() * 100.))
         })
         .collect();
     div().flex_none().bg(t.surface).child(
@@ -605,67 +611,37 @@ fn welcome(ws: Workspace) -> impl IntoElement {
         }))
 }
 
-fn panel_top(ws: Workspace, panels: Panels) -> impl IntoElement {
-    let body: AnyElement = match ws.doc() {
-        None => div().into_any_element(),
-        Some(doc) => match panels.top.get() {
-            "adjustments" => panels::adjustments(doc).into_any_element(),
-            _ => div()
-                .id("props-scroll")
-                .size_full()
-                .overflow_y_scroll()
-                .child(properties::properties(doc))
-                .when(matches!(ws.tool.get(), Tool::Brush | Tool::Eraser), |d| {
-                    d.child(
-                        div()
-                            .px_3()
-                            .pb_3()
-                            .child(properties::header(ws.tool.get().icon(), "Brush"))
-                            .child(div().pt_2().child(inspector("brush", ws.brush))),
-                    )
-                })
-                .into_any_element(),
-        },
-    };
-    panels::group(
-        "panel-top",
-        panels.top,
-        vec![("properties", "Properties"), ("adjustments", "Adjustments")],
-        body,
-    )
-    .size_full()
-}
-
-fn panel_middle(ws: Workspace, panels: Panels) -> impl IntoElement {
-    let body: AnyElement = match (panels.middle.get(), ws.doc()) {
+/// What the panel of this name shows.
+fn panel(ws: Workspace, name: &str) -> AnyElement {
+    let body: AnyElement = match (name, ws.doc()) {
+        ("color", _) => panels::color_panel(ws).into_any_element(),
         ("swatches", _) => panels::swatches(ws).into_any_element(),
+        (_, None) => div().into_any_element(),
+        // These scroll by themselves.
+        ("adjustments", Some(doc)) => return panels::adjustments(doc).into_any_element(),
+        ("history", Some(doc)) => return panels::history_panel(doc).into_any_element(),
+        ("layers", Some(doc)) => return panels::layers_panel(ws, doc).into_any_element(),
         ("navigator", Some(doc)) => panels::navigator(doc).into_any_element(),
         ("histogram", Some(doc)) => panels::histogram_panel(doc).into_any_element(),
-        ("color", _) => panels::color_panel(ws).into_any_element(),
-        _ => div().into_any_element(),
+        (_, Some(doc)) => div()
+            .child(properties::properties(doc))
+            .when(matches!(ws.tool.get(), Tool::Brush | Tool::Eraser), |d| {
+                d.child(
+                    div()
+                        .px_3()
+                        .pb_3()
+                        .child(properties::header(ws.tool.get().icon(), "Brush"))
+                        .child(div().pt_2().child(inspector("brush", ws.brush))),
+                )
+            })
+            .into_any_element(),
     };
-    panels::group(
-        "panel-middle",
-        panels.middle,
-        vec![
-            ("color", "Color"),
-            ("swatches", "Swatches"),
-            ("navigator", "Navigator"),
-            ("histogram", "Histogram"),
-        ],
-        div().id("middle-scroll").size_full().overflow_y_scroll().child(body),
-    )
-    .size_full()
-}
-
-fn panel_bottom(ws: Workspace, panels: Panels) -> impl IntoElement {
-    let body: AnyElement = match (panels.bottom.get(), ws.doc()) {
-        ("history", Some(doc)) => panels::history_panel(doc).into_any_element(),
-        ("layers", Some(doc)) => panels::layers_panel(ws, doc).into_any_element(),
-        _ => div().into_any_element(),
-    };
-    panels::group("panel-bottom", panels.bottom, vec![("layers", "Layers"), ("history", "History")], body)
+    div()
+        .id(SharedString::from(format!("{name}-scroll")))
         .size_full()
+        .overflow_y_scroll()
+        .child(body)
+        .into_any_element()
 }
 
 fn status_bar(ws: Workspace) -> impl IntoElement {
@@ -744,16 +720,43 @@ mod tests {
     }
 
     #[gpui::test]
+    fn panels_can_be_rearranged_and_reset(cx: &mut gpui::TestAppContext) {
+        let (_, _, cx) = setup(cx, 200, 100);
+        assert!(ripplet::testing::exists(cx, "panels-group-color"));
+        // The strip of icons brings a panel to the front, wherever it is.
+        ripplet::testing::click(cx, "rail-navigator");
+        settle(cx);
+        assert!(ripplet::testing::exists(cx, "panels-group-navigator"));
+        // Layers, dropped at the bottom of Properties, gets a place there.
+        let from = cx.debug_bounds("panels-tab-layers").unwrap().center();
+        let to = cx.debug_bounds("panels-group-properties").unwrap();
+        let to = to.origin + gpui::point(to.size.width / 2., to.size.height - px(4.));
+        let none = gpui::Modifiers::none();
+        cx.simulate_mouse_down(from, gpui::MouseButton::Left, none);
+        for i in 1..=4 {
+            cx.simulate_mouse_move(from + (to - from) * (i as f32 / 4.), gpui::MouseButton::Left, none);
+            settle(cx);
+        }
+        cx.simulate_mouse_up(to, gpui::MouseButton::Left, none);
+        settle(cx);
+        assert!(ripplet::testing::exists(cx, "panels-group-layers"));
+        assert!(ripplet::testing::exists(cx, "panels-group-history"), "left behind, now in front");
+        cx.update(|_, _| command::run("view.reset-panels", Args::new())).unwrap();
+        settle(cx);
+        assert!(!ripplet::testing::exists(cx, "panels-group-history"));
+    }
+
+    #[gpui::test]
     fn closing_a_document_frees_its_state(cx: &mut gpui::TestAppContext) {
         let (ws, _, cx) = setup(cx, 200, 100);
         let second = ws.new_document(None, (64, 64), false);
         settle(cx);
         let zoom = panels::zoom_percent(second);
-        assert!(zoom.is_alive() && second.zoom.is_alive());
+        assert!(zoom.is_alive() && second.view.guides().is_alive());
         ws.close(second.id);
         settle(cx);
         assert!(!zoom.is_alive(), "the status bar's zoom signal went with the document");
-        assert!(!second.zoom.is_alive(), "the document's own state was freed");
+        assert!(!second.view.guides().is_alive(), "the document's own state was freed");
         // A new document can't reuse a stale cache entry.
         let third = ws.new_document(None, (64, 64), false);
         assert!(panels::zoom_percent(third).is_alive());
@@ -973,15 +976,16 @@ mod tests {
         for width in [1480., 1000., 1300.] {
             cx.simulate_resize(gpui::size(px(width), px(800.)));
             settle(cx);
-            let (vw, vh) = doc.viewport.get_untracked();
-            let fitted = ((vw - 48.) / 1600.).min((vh - 48.) / 1000.);
-            assert!((doc.zoom.get_untracked() - fitted).abs() < 1e-4, "window {width}: {vw} × {vh}");
+            let map = doc.view.map();
+            let (vw, vh) = map.view;
+            let fitted = ((vw - 56.) / 1600.).min((vh - 56.) / 1000.);
+            assert!((map.zoom - fitted).abs() < 1e-4, "window {width}: {vw} × {vh}");
         }
         // Zooming by hand ends that.
         command::trigger("view.actual", Args::new());
         cx.simulate_resize(gpui::size(px(1100.), px(800.)));
         settle(cx);
-        assert_eq!(doc.zoom.get_untracked(), 1.);
+        assert_eq!(doc.view.zoom(), 1.);
     }
 
     /// A folder of its own for one test, removed afterwards.

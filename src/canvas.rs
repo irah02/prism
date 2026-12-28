@@ -6,9 +6,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ripplet::gpui::{
-    self, Bounds, CursorStyle, MouseButton, ScrollDelta, ScrollEvent, canvas, fill, point, size,
-};
+use ripplet::gpui::{self, Bounds, CursorStyle, MouseButton, canvas, fill, point, size};
 use ripplet::paint::{FrameImages, PixelBuffer, key};
 use ripplet::prelude::*;
 use ripplet_prism::engine::{Backdrop, Raster, TILE, composite_tile};
@@ -98,7 +96,6 @@ pub fn canvas_view(ws: Workspace, doc: Doc, state: CanvasState) -> Component {
         let overlay = signal(Overlay::None);
         let ants = signal(0u32);
         let stats = Rc::new(Cell::new((0usize, 0usize)));
-        let origin = Rc::new(Cell::new((0f32, 0f32)));
         // March the ants while there's a selection.
         spawn_local(async move {
             loop {
@@ -116,8 +113,8 @@ pub fn canvas_view(ws: Workspace, doc: Doc, state: CanvasState) -> Component {
         let outline_cache: Rc<RefCell<OutlineCache>> = Rc::default();
 
         move |_, _| {
-            let zoom = doc.zoom.get();
-            let (pan_x, pan_y) = doc.pan.get();
+            let map = doc.view.map();
+            let (zoom, (pan_x, pan_y)) = (map.zoom, map.origin);
             // Subscribe without keeping Rc clones of the layers alive in the
             // rendered element tree (that would defeat copy-on-write painting).
             doc.layers.track();
@@ -134,18 +131,8 @@ pub fn canvas_view(ws: Workspace, doc: Doc, state: CanvasState) -> Component {
             // ---- tiles ----
             let images = images.clone();
             let stats_paint = stats.clone();
-            let origin_pre = origin.clone();
             let tiles = canvas(
-                move |bounds, _, _| {
-                    origin_pre.set((f32::from(bounds.origin.x), f32::from(bounds.origin.y)));
-                    let size = (f32::from(bounds.size.width), f32::from(bounds.size.height));
-                    if doc.viewport.get_untracked() != size && size.0 > 0. {
-                        doc.viewport.set(size);
-                        if doc.auto_fit.get_untracked() {
-                            doc.fit();
-                        }
-                    }
-                },
+                |_, _, _| (),
                 move |bounds, (), window, _| {
                     let layers = doc.layers.with_untracked(Clone::clone);
                     let preview = doc.preview.get_untracked();
@@ -356,22 +343,19 @@ pub fn canvas_view(ws: Workspace, doc: Doc, state: CanvasState) -> Component {
 
             // ---- input ----
             let drag = drag.clone();
-            let origin_scroll = origin.clone();
             let area = drag_area("canvas", move |e, _, _| {
-                let local = (f32::from(e.local.x), f32::from(e.local.y));
-                let p = doc.doc_point(local);
+                let p = doc.view.map().to_content(e.local);
                 let mut d = drag.borrow_mut();
                 let tool = ws.tool.get_untracked();
                 if e.phase == DragPhase::Start {
-                    d.panning = tool == Tool::Hand
-                        || e.button == MouseButton::Middle
-                        || e.button == MouseButton::Right;
+                    // The viewport itself pans with the middle button.
+                    d.panning = tool == Tool::Hand || e.button == MouseButton::Right;
                     d.serial += 1;
                     d.start = p;
                     d.points.clear();
                 }
                 if d.panning {
-                    doc.pan_by(f32::from(e.delta.x), f32::from(e.delta.y));
+                    doc.view.pan(e.delta.x.into(), e.delta.y.into());
                     return;
                 }
                 doc.cursor.set(Some(p));
@@ -534,7 +518,8 @@ pub fn canvas_view(ws: Workspace, doc: Doc, state: CanvasState) -> Component {
                         }
                     }
                     (Tool::Zoom, DragPhase::Start) => {
-                        doc.zoom_at(if e.modifiers.alt { 0.5 } else { 2. }, local);
+                        let by = if e.modifiers.alt { 0.5 } else { 2. };
+                        doc.view.zoom_around(doc.view.zoom() * by, e.local);
                     }
                     _ => {}
                 }
@@ -555,21 +540,6 @@ pub fn canvas_view(ws: Workspace, doc: Doc, state: CanvasState) -> Component {
                 | Tool::Picker
                 | Tool::Fill
                 | Tool::Gradient => CursorStyle::Crosshair,
-            })
-            .on_scroll(move |e: &ScrollEvent, _, _| {
-                let d = match e.delta {
-                    ScrollDelta::Pixels(p) => (f32::from(p.x), f32::from(p.y)),
-                    ScrollDelta::Lines(l) => (l.x * 40., l.y * 40.),
-                };
-                if e.modifiers.control || e.modifiers.platform || e.modifiers.alt {
-                    let o = origin_scroll.get();
-                    let at = (f32::from(e.position.x) - o.0, f32::from(e.position.y) - o.1);
-                    doc.zoom_at((1.0018f32).powf(d.1), at);
-                } else if e.modifiers.shift {
-                    doc.pan_by(d.1, d.0);
-                } else {
-                    doc.pan_by(d.0, d.1);
-                }
             })
             .child(tiles)
             .child(hover_tracker(doc));
@@ -596,7 +566,7 @@ pub fn canvas_view(ws: Workspace, doc: Doc, state: CanvasState) -> Component {
                     .border_color(hsla(0., 0., 1., 0.85))
                     .child(div().size_full().rounded_full().border_1().border_color(hsla(0., 0., 0., 0.35)))
             });
-            area.child(edge).child(marks).children(brush_cursor)
+            viewport("canvas-view", doc.view, |_| area.child(edge).child(marks).children(brush_cursor))
         }
     })
     .key(("canvas", doc.id as usize))
@@ -617,9 +587,8 @@ fn hover_tracker(doc: Doc) -> impl IntoElement {
                 if phase != gpui::DispatchPhase::Bubble {
                     return;
                 }
-                let local =
-                    (f32::from(e.position.x - bounds.origin.x), f32::from(e.position.y - bounds.origin.y));
-                let next = bounds.contains(&e.position).then(|| doc.doc_point(local));
+                let local = e.position - bounds.origin;
+                let next = bounds.contains(&e.position).then(|| doc.view.map().to_content(local));
                 if doc.cursor.get_untracked() != next {
                     doc.cursor.set(next);
                 }

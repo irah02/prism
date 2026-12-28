@@ -16,25 +16,6 @@ pub fn muted_label(text: impl Into<SharedString>) -> Div {
     div().text_size(use_theme().scaled(13.)).text_color(use_theme().muted).child(text.into())
 }
 
-/// A panel group: a tab bar over the selected panel.
-pub fn group<T: Clone + PartialEq + 'static>(
-    id: &'static str,
-    selected: Signal<T>,
-    tabs: Vec<(T, &'static str)>,
-    body: impl IntoElement,
-) -> Div {
-    let t = use_theme();
-    div()
-        .flex()
-        .flex_col()
-        .min_h_0()
-        .bg(t.surface)
-        .border_b_1()
-        .border_color(t.border)
-        .child(tab_bar(id, selected, tabs))
-        .child(div().flex_1().min_h_0().child(body))
-}
-
 pub fn row_label(label: &'static str, control: impl IntoElement) -> Div {
     div()
         .flex()
@@ -146,16 +127,11 @@ pub fn navigator(doc: Doc) -> impl IntoElement {
     doc.preview.track();
     doc.settled.track();
     let (w, h) = doc.size.get();
-    let zoom = doc.zoom.get();
-    let (pan_x, pan_y) = doc.pan.get();
-    let (vw, vh) = doc.viewport.get();
+    let map = doc.view.map();
+    let zoom = map.zoom;
     // The visible part of the image, in fractions.
-    let view = (
-        -pan_x / (w as f32 * zoom),
-        -pan_y / (h as f32 * zoom),
-        vw / (w as f32 * zoom),
-        vh / (h as f32 * zoom),
-    );
+    let (x, y, across, down) = map.visible();
+    let view = (x / w as f32, y / h as f32, across / w as f32, down / h as f32);
     let box_w = 248.;
     let box_h = box_w * h as f32 / w.max(1) as f32;
     div()
@@ -168,7 +144,7 @@ pub fn navigator(doc: Doc) -> impl IntoElement {
                 if matches!(e.phase, DragPhase::Start | DragPhase::Move) {
                     let (fx, fy) = e.fraction();
                     let (w, h) = doc.dims();
-                    doc.center_on(fx * w as f32, fy * h as f32);
+                    doc.view.center_on(fx * w as f32, fy * h as f32);
                 }
             })
             .w(px(box_w))
@@ -214,12 +190,12 @@ pub fn navigator(doc: Doc) -> impl IntoElement {
                 .gap_2()
                 .child(
                     icon_button("nav-out", Icon::ZoomOut, "Zoom out", false)
-                        .on_click(move |_, _, _| doc.zoom_center(0.8)),
+                        .on_click(move |_, _, _| doc.view.set_zoom(doc.view.zoom() * 0.8)),
                 )
                 .child(div().flex_1().child(slider("nav-zoom", zoom_signal(doc), -4.6..=3.4)))
                 .child(
                     icon_button("nav-in", Icon::ZoomIn, "Zoom in", false)
-                        .on_click(move |_, _, _| doc.zoom_center(1.25)),
+                        .on_click(move |_, _, _| doc.view.set_zoom(doc.view.zoom() * 1.25)),
                 )
                 .child(div().w(px(44.)).text_xs().text_color(t.muted).child(format!("{:.0}%", zoom * 100.))),
         )
@@ -252,18 +228,18 @@ fn per_doc(
 pub fn zoom_percent(doc: Doc) -> Signal<f32> {
     thread_local! { static PERCENT: PerDoc = Default::default(); }
     per_doc(&PERCENT, doc, move || {
-        let s = signal((doc.zoom.get_untracked() * 100.).round());
+        let s = signal((untrack(|| doc.view.zoom()) * 100.).round());
         effect(move || {
             let target = s.get().clamp(1., 3200.) / 100.;
             untrack(|| {
                 // More than rounding to a whole percent explains: typed in.
-                if (doc.zoom.get() - target).abs() > 0.0051 {
-                    doc.zoom_center(target / doc.zoom.get());
+                if (doc.view.zoom() - target).abs() > 0.0051 {
+                    doc.view.set_zoom(target);
                 }
             });
         });
         effect(move || {
-            let z = (doc.zoom.get() * 100.).round();
+            let z = (doc.view.zoom() * 100.).round();
             untrack(|| {
                 if (s.get() - z).abs() >= 1. {
                     s.set(z);
@@ -278,17 +254,17 @@ pub fn zoom_percent(doc: Doc) -> Signal<f32> {
 fn zoom_signal(doc: Doc) -> Signal<f32> {
     thread_local! { static ZOOMS: PerDoc = Default::default(); }
     per_doc(&ZOOMS, doc, move || {
-        let s = signal(doc.zoom.get_untracked().ln());
+        let s = signal(untrack(|| doc.view.zoom()).ln());
         effect(move || {
             let target = s.get();
             untrack(|| {
-                if (doc.zoom.get().ln() - target).abs() > 1e-3 {
-                    doc.zoom_to(target.exp());
+                if (doc.view.zoom().ln() - target).abs() > 1e-3 {
+                    doc.view.set_zoom(target.exp());
                 }
             });
         });
         effect(move || {
-            let z = doc.zoom.get().ln();
+            let z = doc.view.zoom().ln();
             untrack(|| {
                 if (s.get() - z).abs() > 1e-3 {
                     s.set(z);

@@ -717,10 +717,10 @@ pub fn register(ws: Workspace, canvas: CanvasState, dialog: Signal<Option<Dialog
                 }),
         );
     };
-    view("view.zoom-in", "Zoom In", "mod-=", |d| d.zoom_center(1.25));
-    view("view.zoom-out", "Zoom Out", "mod--", |d| d.zoom_center(0.8));
+    view("view.zoom-in", "Zoom In", "mod-=", |d| d.view.set_zoom(d.view.zoom() * 1.25));
+    view("view.zoom-out", "Zoom Out", "mod--", |d| d.view.set_zoom(d.view.zoom() * 0.8));
     view("view.fit", "Fit on Screen", "mod-0", |d| d.fit());
-    view("view.actual", "Actual Pixels", "mod-1", |d| d.zoom_to(1.));
+    view("view.actual", "Actual Pixels", "mod-1", |d| d.view.set_zoom(1.));
     command::register(
         Command::new("view.transparency", "Toggle Transparency Grid").category("View").no_automation().run(
             move || {

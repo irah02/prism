@@ -240,11 +240,9 @@ pub struct Doc {
     pub last_save: Signal<u64>,
     /// True while a brush/eraser drag is being painted.
     stroking: Signal<bool>,
-    pub zoom: Signal<f32>,
-    pub pan: Signal<(f32, f32)>,
-    /// Keep the image fitted to the window, until the user zooms or pans.
-    pub auto_fit: Signal<bool>,
-    pub viewport: Signal<(f32, f32)>,
+    /// Zoom and position of the canvas: fitted to it until the user zooms or
+    /// pans.
+    pub view: Viewport,
     pub cursor: Signal<Option<(f32, f32)>>,
     pub history: UndoHistory,
 }
@@ -300,6 +298,7 @@ impl Doc {
     fn create(id: u64, name: String, layers: Vec<Layer>, size: (u32, u32), untitled: bool) -> Doc {
         let history = UndoHistory::new().with_limit(80);
         let first_active = layers.last().map_or(0, |l| l.id);
+        let view = Viewport::new(size.0 as f32, size.1 as f32).zoom_limits(0.01, 32.);
         let next = layers.iter().map(|l| l.id).max().unwrap_or(0) + 1;
         let doc = Doc {
             id,
@@ -318,13 +317,15 @@ impl Doc {
             saved: signal(0),
             last_save: signal(0),
             stroking: signal(false),
-            zoom: signal(1.),
-            pan: signal((0., 0.)),
-            auto_fit: signal(true),
-            viewport: signal((800., 600.)),
+            view,
             cursor: signal(None),
             history,
         };
+        // Cropping, resizing and undoing those change the canvas.
+        effect(move || {
+            let (w, h) = doc.size.get();
+            view.set_content_size(w as f32, h as f32);
+        });
         // Any change to the image (including undo) makes it unsaved.
         let mut first = true;
         effect(move || {
@@ -687,7 +688,6 @@ impl Doc {
             });
             self.size.set(size);
             self.selection.set(None);
-            self.auto_fit.set(true);
         });
         self.fit();
     }
@@ -742,67 +742,9 @@ impl Doc {
 
     // ---- view --------------------------------------------------------------
 
-    /// Fits the image in the viewport with a margin.
+    /// Fits the image in the canvas, and keeps it fitted as that resizes.
     pub fn fit(&self) {
-        let (vw, vh) = self.viewport.get_untracked();
-        let (w, h) = self.dims();
-        let z = ((vw - 48.) / w as f32).min((vh - 48.) / h as f32).clamp(0.01, 32.);
-        batch(|| {
-            self.zoom.set(z);
-            self.pan.set(((vw - w as f32 * z) / 2., (vh - h as f32 * z) / 2.));
-            self.auto_fit.set(true);
-        });
-    }
-
-    /// Zooms by `factor` keeping the viewport point `at` fixed.
-    pub fn zoom_at(&self, factor: f32, at: (f32, f32)) {
-        let z = self.zoom.get_untracked();
-        let nz = (z * factor).clamp(0.01, 32.);
-        let (px, py) = self.pan.get_untracked();
-        let k = nz / z;
-        batch(|| {
-            self.zoom.set(nz);
-            self.pan.set((at.0 - (at.0 - px) * k, at.1 - (at.1 - py) * k));
-            self.auto_fit.set(false);
-        });
-    }
-
-    pub fn zoom_center(&self, factor: f32) {
-        let (vw, vh) = self.viewport.get_untracked();
-        self.zoom_at(factor, (vw / 2., vh / 2.));
-    }
-
-    /// Sets an absolute zoom, keeping the centre.
-    pub fn zoom_to(&self, zoom: f32) {
-        self.zoom_center(zoom / self.zoom.get_untracked());
-    }
-
-    /// Pans the view by (dx, dy) screen pixels.
-    pub fn pan_by(&self, dx: f32, dy: f32) {
-        batch(|| {
-            self.pan.update(|(x, y)| {
-                *x += dx;
-                *y += dy;
-            });
-            self.auto_fit.set(false);
-        });
-    }
-
-    /// Centres the view on a document point.
-    pub fn center_on(&self, x: f32, y: f32) {
-        let (vw, vh) = self.viewport.get_untracked();
-        let z = self.zoom.get_untracked();
-        batch(|| {
-            self.pan.set((vw / 2. - x * z, vh / 2. - y * z));
-            self.auto_fit.set(false);
-        });
-    }
-
-    /// Viewport point to document point.
-    pub fn doc_point(&self, p: (f32, f32)) -> (f32, f32) {
-        let z = self.zoom.get_untracked();
-        let (px, py) = self.pan.get_untracked();
-        ((p.0 - px) / z, (p.1 - py) / z)
+        self.view.fit();
     }
 }
 
