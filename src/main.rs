@@ -41,6 +41,7 @@ fn main() {
         .size(1480., 920.)
         .theme(Theme::studio())
         .automation(true)
+        .remember_window()
         .run(move || {
             component(move || {
                 let ws = Workspace::new();
@@ -93,8 +94,8 @@ fn default_panels() -> DockLayout {
 fn app(ws: Workspace) -> Component {
     component_with(move |window, cx| {
         let canvas = CanvasState::new();
-        let safety = Safety::new(ws, cx.to_async());
-        window.on_window_should_close(cx, move |_, _| safety.allow_quit());
+        let safety = ripplet::unsaved::guard(ws);
+        safety.watch(window, cx);
         let dialog = signal(None::<Dialog>);
         dialogs::remember(ws);
         commands::register(ws, canvas, dialog, safety);

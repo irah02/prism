@@ -196,7 +196,7 @@ impl Tool {
 
 /// Brush settings: a field-level store, so the size readout doesn't
 /// re-render when hardness changes.
-#[derive(Store, Inspect, Clone, PartialEq)]
+#[derive(FieldStore, Inspect, Clone, PartialEq)]
 pub struct Brush {
     #[inspect(min = 1, max = 1000, step = 1, suffix = "px")]
     pub size: f32,
@@ -811,7 +811,7 @@ thread_local! {
 }
 
 /// Settings of the selection tools.
-#[derive(Store, Clone, PartialEq)]
+#[derive(FieldStore, Clone, PartialEq)]
 pub struct SelectOptions {
     pub feather: f32,
     pub tolerance: f32,

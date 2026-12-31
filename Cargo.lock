@@ -4590,27 +4590,31 @@ dependencies = [
 
 [[package]]
 name = "ripplet"
-version = "2.2.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "35f6ad4048e83863afb3a8e06e2dc70d40537d32ad05a6ea912d665949e67001"
+checksum = "f933e6a147f3980592e500542f2fbbfeb00a662f5b368cb5c2a9cc2f77bc8319"
 dependencies = [
+ "ashpd 0.13.13",
  "futures",
  "gpui",
  "gpui_platform",
  "gpui_platform_apple",
  "image",
+ "objc2-app-kit 0.3.2",
  "ripplet-macros",
  "ripplet-reactive",
  "serde",
  "serde_json",
+ "signal-hook",
  "unicode-segmentation",
+ "windows 0.62.2",
 ]
 
 [[package]]
 name = "ripplet-macros"
-version = "2.2.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68701c1532e015d538b7924901705b0e8dfbd59f0ceffac2b0dd909dd64ecb2a"
+checksum = "665d5403e6e2808d5b73251511418b8f5be005936631044e811c933ef43fc010"
 dependencies = [
  "proc-macro2",
  "quote",
@@ -4619,9 +4623,9 @@ dependencies = [
 
 [[package]]
 name = "ripplet-reactive"
-version = "2.2.0"
+version = "3.0.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "07803d798836988bff81ecf6748a29d59f6ebd05d77630e86f0e1d9fe0260ab7"
+checksum = "37a7e8fa9b3a62b01abb4d7ff8a014cc2e7201fb3755d9ad62d64614e4177a40"
 
 [[package]]
 name = "roxmltree"
@@ -4894,6 +4898,16 @@ name = "shlex"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f8fadd59c855ef2080decdef8ff161eb6661b86933c9d82e5ba29dc602a55aba"
+
+[[package]]
+name = "signal-hook"
+version = "0.3.18"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d881a16cf4426aa584979d30bd82cb33429027e42122b169753d6ef1085ed6e2"
+dependencies = [
+ "libc",
+ "signal-hook-registry",
+]
 
 [[package]]
 name = "signal-hook-registry"
