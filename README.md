@@ -16,7 +16,7 @@ A layered image editor in the style of pro suites, built with
   rotate.
 * Brush, eraser, fill, gradient, eyedropper, move and zoom tools.
 * Docked Properties, Adjustments, Colour, Swatches, Navigator, Histogram, Layers and History
-  panels.
+  panels. Drag them by their tabs to arrange them your way.
 * Copy, cut and paste, also to and from other apps. Pasting an image larger than the canvas offers
   to enlarge the canvas. Drop image files on the window to open them.
 * Open PNG, JPEG and WebP (photos the right way up); save layered `.prism` documents; export.

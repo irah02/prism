@@ -2,6 +2,13 @@
 
 Each release's section here is what its release page shows.
 
+## Unreleased
+
+- **Movable panels.** Drag panels by their tabs to rearrange them. **View → Reset Panels** puts them
+  back where they started.
+- The window opens where it was, at the size it had.
+- Built on Ripplet 3.0.
+
 ## 0.2.0
 
 - **Background save and export.** Saving a `.prism` document or exporting PNG, JPEG or WebP now runs
@@ -13,8 +20,6 @@ Each release's section here is what its release page shows.
   image larger than the canvas asks whether to enlarge the canvas or cut off what does not fit.
 - **Opening files.** Drop image files on the window to open them, reopen recent files from the File
   menu, and open photos the right way up from their EXIF orientation.
-- **Movable panels.** Drag panels by their tabs to rearrange them. **View → Reset Panels** puts them
-  back where they started.
 - Refits the view after resizing the window, and fixes a crash on some selection outlines.
 
 ## 0.1.1
